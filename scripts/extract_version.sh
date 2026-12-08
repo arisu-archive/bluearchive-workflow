@@ -15,11 +15,8 @@ fi
 
 latest_version=$(jq -jr '.[0].version // ""' output.json)
 if [ -z "$latest_version" ]; then
-    echo "version=$latest_version" >> "$GITHUB_OUTPUT"
-    echo "::notice title=Latest APK Version::$latest_version"
-    echo "Latest version not found. Skipping..."
-    echo "skip=true" >> "$GITHUB_OUTPUT"
-    exit 0
+    echo "::error title=Missing APK Version::Crawler returned no version"
+    exit 1
 fi
 
 if [[ ! "$latest_version" =~ $VERSION_REGEX ]]; then

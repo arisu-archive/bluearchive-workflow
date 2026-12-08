@@ -181,10 +181,26 @@ assert_gh_no_line() {
     fi
 }
 
+assert_gh_no_key() {
+    local key=$1
+    if grep -Eq -- "^${key}=" "$LAST_GH_OUTPUT"; then
+        fail "unexpected GITHUB_OUTPUT key '${key}=' in: $(tr '\n' ';' < "$LAST_GH_OUTPUT")"
+    fi
+}
+
 assert_output_contains() {
     local needle=$1
     if ! grep -Fq -- "$needle" "$LAST_COMBINED"; then
         fail "expected output containing '$needle', got: $(tr '\n' ' ' < "$LAST_COMBINED")"
+    fi
+}
+
+assert_error_count() {
+    local expected=$1
+    local actual
+    actual=$(grep -F -c -- '::error' "$LAST_COMBINED") || actual=0
+    if [ "$actual" -ne "$expected" ]; then
+        fail "expected $expected ::error annotation(s), got $actual (output: $(tr '\n' ' ' < "$LAST_COMBINED"))"
     fi
 }
 
@@ -362,28 +378,40 @@ case_curl_network_error_fails() {
     assert_curl_call_count 1 || return 1
 }
 
-case_crawler_empty_array_skips() {
-    TEST_CURL_STATUS=200 \
-    TEST_CURL_BODY="1.96.474931" \
-    TEST_CURL_EXIT="" \
-    run_extract '[]' "com.nexon.bluearchive" "false"
+case_crawler_empty_array_fails() {
+    local force
+    for force in "false" "true"; do
+        TEST_CURL_STATUS=200 \
+        TEST_CURL_BODY="1.96.474931" \
+        TEST_CURL_EXIT="" \
+        run_extract '[]' "com.nexon.bluearchive" "$force"
 
-    assert_rc_eq 0 || return 1
-    assert_gh_has_line "skip=true" || return 1
-    assert_gh_no_line "skip=false" || return 1
-    assert_curl_not_called || return 1
+        assert_rc_eq 1 || return 1
+        assert_gh_no_key "skip" || return 1
+        assert_gh_no_key "version" || return 1
+        assert_error_count 1 || return 1
+        assert_output_contains "no version" || return 1
+        assert_curl_not_called || return 1
+    done
 }
 
-case_crawler_empty_version_skips() {
-    TEST_CURL_STATUS=200 \
-    TEST_CURL_BODY="1.96.474931" \
-    TEST_CURL_EXIT="" \
-    run_extract '[{"version":""}]' "com.nexon.bluearchive" "false"
+case_crawler_empty_version_fails() {
+    local payload force
+    for payload in '[{}]' '[{"version":null}]' '[{"version":""}]'; do
+        for force in "false" "true"; do
+            TEST_CURL_STATUS=200 \
+            TEST_CURL_BODY="1.96.474931" \
+            TEST_CURL_EXIT="" \
+            run_extract "$payload" "com.nexon.bluearchive" "$force"
 
-    assert_rc_eq 0 || return 1
-    assert_gh_has_line "skip=true" || return 1
-    assert_gh_no_line "skip=false" || return 1
-    assert_curl_not_called || return 1
+            assert_rc_eq 1 || return 1
+            assert_gh_no_key "skip" || return 1
+            assert_gh_no_key "version" || return 1
+            assert_error_count 1 || return 1
+            assert_output_contains "no version" || return 1
+            assert_curl_not_called || return 1
+        done
+    done
 }
 
 case_missing_output_json_skips() {
@@ -499,8 +527,8 @@ run_case "http_200_same_version_crlf_cr_or_none_skips" case_http_200_same_versio
 run_case "http_200_different_version_proceeds" case_http_200_different_version_proceeds
 run_case "http_500_fails" case_http_500_fails
 run_case "curl_network_error_fails" case_curl_network_error_fails
-run_case "crawler_empty_array_skips" case_crawler_empty_array_skips
-run_case "crawler_empty_version_skips" case_crawler_empty_version_skips
+run_case "crawler_empty_array_fails" case_crawler_empty_array_fails
+run_case "crawler_empty_version_fails" case_crawler_empty_version_fails
 run_case "missing_output_json_skips" case_missing_output_json_skips
 run_case "crawler_invalid_version_fails" case_crawler_invalid_version_fails
 run_case "force_update_skips_version_check" case_force_update_skips_version_check
