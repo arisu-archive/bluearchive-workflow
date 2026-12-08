@@ -1,0 +1,61 @@
+name: Release Chain Doctor
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  doctor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+          owner: arisu-archive
+          repositories: |
+            arona-flatbuffers
+            arona-protos
+            assets-dumper
+            bluearchive-data
+            bluearchive-workflow
+            go-arona
+            go-plana
+            plana-flatbuffers
+            plana-protos
+            protocol-encoder-go
+          permission-actions: write
+          permission-checks: read
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: read
+      - name: Verify installation repositories
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          expected=$(sort <<'EOF'
+          arona-flatbuffers
+          arona-protos
+          assets-dumper
+          bluearchive-data
+          bluearchive-workflow
+          go-arona
+          go-plana
+          plana-flatbuffers
+          plana-protos
+          protocol-encoder-go
+          EOF
+          )
+          actual=$(gh api installation/repositories --paginate --jq '.repositories[].name' | sort)
+          if ! diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual"); then
+            echo "::error title=Release Chain Doctor Failed::Installation repositories do not match the expected 10 repositories."
+            exit 1
+          fi
+          echo "Verified GitHub App access to all 10 repositories."
