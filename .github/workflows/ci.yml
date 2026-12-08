@@ -15,12 +15,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
-      - name: Setup Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -t . -v
+      - name: Check script syntax
+        run: bash -n scripts/extract_version.sh scripts/upload.sh
+      - name: Run extract_version tests
+        run: bash tests/test_extract_version.sh
+      - name: Run upload tests
+        run: bash tests/test_upload.sh
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
