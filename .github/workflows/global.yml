@@ -25,6 +25,10 @@ on:
         required: false
         description: "Override the detected version"
         default: ""
+      skip_chain:
+        type: boolean
+        default: false
+        description: "Do not start the release chain after this run"
 
 env:
   PACKAGE_NAME: ${{ inputs.package_name || 'com.nexon.bluearchive' }}
@@ -98,3 +102,13 @@ jobs:
             ./global-metadata.dat \
             ./decompiled.zip \
             ./key.pem
+
+  release-chain:
+    needs: inspect-apk
+    if: needs.inspect-apk.outputs.skip == 'false' && !inputs.skip_chain
+    uses: ./.github/workflows/release-chain.yml
+    with:
+      package: ${{ inputs.package_name || 'com.nexon.bluearchive' }}
+      game_version: ${{ needs.inspect-apk.outputs.version }}
+    secrets:
+      RELEASE_CHAIN_APP_PRIVATE_KEY: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
