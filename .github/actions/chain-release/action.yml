@@ -1,0 +1,96 @@
+name: Chain release
+description: >-
+  Release-chain "release" (design D5): wait for the release-please release that
+  contains a merge commit. A release PR that contains it is gated and merged
+  (its own title as squash subject), then the tag is awaited.
+
+inputs:
+  step:
+    description: Chain step, for messages
+    required: true
+  repo:
+    description: Repository name under arisu-archive
+    required: true
+  sha:
+    description: Merge commit the release must contain
+    required: true
+  release-workflow:
+    description: The repository's release-please workflow file
+    required: true
+  required-checks:
+    description: Required check names for the release PR as a JSON array
+    required: true
+  client-id:
+    description: Client ID of the release-chain GitHub App
+    required: true
+  private-key:
+    description: Private key of the release-chain GitHub App
+    required: true
+
+outputs:
+  tag:
+    description: Release tag that contains the commit
+    value: ${{ steps.find2.outputs.tag || steps.find1.outputs.tag }}
+  url:
+    description: Release URL
+    value: ${{ steps.find2.outputs.url || steps.find1.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Mint token
+      id: token1
+      uses: ./.github/actions/chain-token
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        repo: ${{ inputs.repo }}
+
+    - name: Find the release or the release PR
+      id: find1
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token1.outputs.token }}
+        STEP: ${{ inputs.step }}
+        REPO: ${{ inputs.repo }}
+        SHA: ${{ inputs.sha }}
+        RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
+        MODE: find
+      run: bash "$GITHUB_ACTION_PATH/release.sh"
+
+    - name: Gate and merge the release PR
+      id: gate
+      if: steps.find1.outputs.pr != ''
+      uses: ./.github/actions/chain-gate-and-merge
+      with:
+        step: ${{ inputs.step }}
+        repo: ${{ inputs.repo }}
+        pr: ${{ steps.find1.outputs.pr }}
+        base: master
+        head-prefix: release-please--branches--master
+        contains-sha: ${{ inputs.sha }}
+        required-checks: ${{ inputs.required-checks }}
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+
+    - name: Mint token after the merge
+      id: token2
+      if: steps.find1.outputs.pr != ''
+      uses: ./.github/actions/chain-token
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        repo: ${{ inputs.repo }}
+
+    - name: Wait for the release tag
+      id: find2
+      if: steps.find1.outputs.pr != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token2.outputs.token }}
+        STEP: ${{ inputs.step }}
+        REPO: ${{ inputs.repo }}
+        SHA: ${{ inputs.sha }}
+        RELEASE_WORKFLOW: ${{ inputs.release-workflow }}
+        MODE: tag
+      run: bash "$GITHUB_ACTION_PATH/release.sh"

@@ -1,0 +1,696 @@
+name: Release Chain
+
+# Carries a new game version through the downstream repositories:
+#
+#   plan -> flatbuffers -> protos -> go-client --+
+#                       -> encoder --------------+-> data
+#                       -> assets-dumper --------+
+#
+# Each step job checks its postcondition first, so a re-run ("Re-run failed
+# jobs") resumes where the chain stopped. The coordinator only dispatches
+# workflows, gates CI, squash-merges its own PRs pinned to the gated head and
+# reads releases (see the chain-* actions in .github/actions).
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        type: string
+        required: true
+        description: Package name of the game (com.nexon.bluearchive or com.YostarJP.BlueArchive)
+      game_version:
+        type: string
+        required: true
+        description: Game version published by this repository
+    secrets:
+      RELEASE_CHAIN_APP_PRIVATE_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      package:
+        type: choice
+        required: true
+        description: Package name of the game
+        options:
+          - com.nexon.bluearchive
+          - com.YostarJP.BlueArchive
+      game_version:
+        type: string
+        required: true
+        description: Game version, e.g. 1.96.484093
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      region: ${{ steps.plan.outputs.region }}
+      codename: ${{ steps.plan.outputs.codename }}
+      game_version: ${{ steps.plan.outputs.game_version }}
+    steps:
+      - name: Map package to region
+        id: plan
+        env:
+          PACKAGE: ${{ inputs.package }}
+          GAME_VERSION: ${{ inputs.game_version }}
+        run: |
+          set -euo pipefail
+          if [[ ! $GAME_VERSION =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "::error title=plan failed::game_version is not a version of digits and dots (e.g. 1.96.484093)"
+            exit 1
+          fi
+          case $PACKAGE in
+            com.nexon.bluearchive) region=global codename=arona ;;
+            com.YostarJP.BlueArchive) region=japan codename=plana ;;
+            *)
+              echo "::notice title=Release chain skipped::Only com.nexon.bluearchive and com.YostarJP.BlueArchive have a release chain."
+              region='' codename=''
+              ;;
+          esac
+          {
+            echo "region=$region"
+            echo "codename=$codename"
+            echo "game_version=$GAME_VERSION"
+          } >>"$GITHUB_OUTPUT"
+
+  flatbuffers:
+    name: flatbuffers (${{ needs.plan.outputs.codename }}-flatbuffers)
+    needs: plan
+    if: needs.plan.outputs.region != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    concurrency:
+      group: release-chain-${{ needs.plan.outputs.region }}-flatbuffers
+      cancel-in-progress: false
+    outputs:
+      version: ${{ steps.result.outputs.version }}
+      changed: ${{ steps.result.outputs.changed }}
+    steps:
+      - name: Check out the chain actions
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - name: Step contract
+        id: spec
+        uses: ./.github/actions/chain-spec
+        with:
+          step: flatbuffers
+          codename: ${{ needs.plan.outputs.codename }}
+          game-version: ${{ needs.plan.outputs.game_version }}
+      - name: Postcondition at the latest release
+        id: before
+        uses: ./.github/actions/chain-check
+        with:
+          step: flatbuffers
+          repo: ${{ steps.spec.outputs.repo }}
+          ref: latest-release
+          path: ${{ steps.spec.outputs.check-path }}
+          mode: ${{ steps.spec.outputs.check-mode }}
+          expected: ${{ steps.spec.outputs.check-expected }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Find or dispatch the schema PR
+        id: pr
+        if: steps.before.outputs.satisfied == 'false'
+        uses: ./.github/actions/chain-find-or-dispatch
+        with:
+          step: flatbuffers
+          repo: ${{ steps.spec.outputs.repo }}
+          workflow: ${{ steps.spec.outputs.workflow }}
+          inputs: ${{ steps.spec.outputs.inputs }}
+          branch: ${{ steps.spec.outputs.branch }}
+          base: ${{ steps.spec.outputs.base }}
+          title: ${{ steps.spec.outputs.title }}
+          required-checks: ${{ steps.spec.outputs.required-checks }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Wait for the release
+        id: release
+        if: steps.pr.outputs.result == 'merged'
+        uses: ./.github/actions/chain-release
+        with:
+          step: flatbuffers
+          repo: ${{ steps.spec.outputs.repo }}
+          sha: ${{ steps.pr.outputs.sha }}
+          release-workflow: ${{ steps.spec.outputs.release-workflow }}
+          required-checks: ${{ steps.spec.outputs.required-checks }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Postcondition after the PR
+        id: after
+        if: steps.pr.outputs.result != ''
+        uses: ./.github/actions/chain-check
+        with:
+          step: flatbuffers
+          repo: ${{ steps.spec.outputs.repo }}
+          ref: ${{ steps.release.outputs.tag || 'latest-release' }}
+          path: ${{ steps.spec.outputs.check-path }}
+          mode: ${{ steps.spec.outputs.check-mode }}
+          expected: ${{ steps.spec.outputs.check-expected }}
+          require: 'true'
+          fail-reason: ${{ steps.pr.outputs.result == 'merged' && 'postcondition failed' || 'workflow succeeded but opened no PR' }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Record result
+        id: result
+        uses: ./.github/actions/chain-result
+        with:
+          step: flatbuffers
+          repo: ${{ steps.spec.outputs.repo }}
+          version: ${{ steps.after.outputs.ref || steps.before.outputs.ref }}
+          version-kind: tag
+          changed: ${{ steps.pr.outputs.result == 'merged' }}
+          link: ${{ steps.release.outputs.url || steps.pr.outputs.url || steps.after.outputs.url || steps.before.outputs.url }}
+
+  protos:
+    name: protos (${{ needs.plan.outputs.codename }}-protos)
+    needs: [plan, flatbuffers]
+    if: needs.plan.outputs.region != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: release-chain-${{ needs.plan.outputs.region }}-protos
+      cancel-in-progress: false
+    outputs:
+      version: ${{ steps.result.outputs.version }}
+      changed: ${{ steps.result.outputs.changed }}
+    steps:
+      - name: Check out the chain actions
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - name: Step contract
+        id: spec
+        uses: ./.github/actions/chain-spec
+        with:
+          step: protos
+          codename: ${{ needs.plan.outputs.codename }}
+          flatbuffers-version: ${{ needs.flatbuffers.outputs.version }}
+      - name: Postcondition at the latest release
+        id: before
+        uses: ./.github/actions/chain-check
+        with:
+          step: protos
+          repo: ${{ steps.spec.outputs.repo }}
+          ref: latest-release
+          path: ${{ steps.spec.outputs.check-path }}
+          mode: ${{ steps.spec.outputs.check-mode }}
+          expected: ${{ steps.spec.outputs.check-expected }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Find or dispatch the bump PR
+        id: pr
+        if: steps.before.outputs.satisfied == 'false'
+        uses: ./.github/actions/chain-find-or-dispatch
+        with:
+          step: protos
+          repo: ${{ steps.spec.outputs.repo }}
+          workflow: ${{ steps.spec.outputs.workflow }}
+          inputs: ${{ steps.spec.outputs.inputs }}
+          branch: ${{ steps.spec.outputs.branch }}
+          base: ${{ steps.spec.outputs.base }}
+          title: ${{ steps.spec.outputs.title }}
+          required-checks: ${{ steps.spec.outputs.required-checks }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Wait for the release
+        id: release
+        if: steps.pr.outputs.result == 'merged'
+        uses: ./.github/actions/chain-release
+        with:
+          step: protos
+          repo: ${{ steps.spec.outputs.repo }}
+          sha: ${{ steps.pr.outputs.sha }}
+          release-workflow: ${{ steps.spec.outputs.release-workflow }}
+          required-checks: ${{ steps.spec.outputs.required-checks }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Postcondition after the PR
+        id: after
+        if: steps.pr.outputs.result != ''
+        uses: ./.github/actions/chain-check
+        with:
+          step: protos
+          repo: ${{ steps.spec.outputs.repo }}
+          ref: ${{ steps.release.outputs.tag || 'latest-release' }}
+          path: ${{ steps.spec.outputs.check-path }}
+          mode: ${{ steps.spec.outputs.check-mode }}
+          expected: ${{ steps.spec.outputs.check-expected }}
+          require: 'true'
+          fail-reason: ${{ steps.pr.outputs.result == 'merged' && 'postcondition failed' || 'workflow succeeded but opened no PR' }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Record result
+        id: result
+        uses: ./.github/actions/chain-result
+        with:
+          step: protos
+          repo: ${{ steps.spec.outputs.repo }}
+          version: ${{ steps.after.outputs.ref || steps.before.outputs.ref }}
+          version-kind: tag
+          changed: ${{ steps.pr.outputs.result == 'merged' }}
+          link: ${{ steps.release.outputs.url || steps.pr.outputs.url || steps.after.outputs.url || steps.before.outputs.url }}
+
+  go-client:
+    name: go-client (go-${{ needs.plan.outputs.codename }})
+    needs: [plan, flatbuffers, protos]
+    if: needs.plan.outputs.region != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: release-chain-${{ needs.plan.outputs.region }}-go-client
+      cancel-in-progress: false
+    outputs:
+      version: ${{ steps.result.outputs.version }}
+      changed: ${{ steps.result.outputs.changed }}
+    steps:
+      - name: Check out the chain actions
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - name: Step contract
+        id: spec
+        uses: ./.github/actions/chain-spec
+        with:
+          step: go-client
+          codename: ${{ needs.plan.outputs.codename }}
+          flatbuffers-version: ${{ needs.flatbuffers.outputs.version }}
+          protos-version: ${{ needs.protos.outputs.version }}
+      - name: Postcondition at the latest release
+        id: before
+        uses: ./.github/actions/chain-check
+        with:
+          step: go-client
+          repo: ${{ steps.spec.outputs.repo }}
+          ref: latest-release
+          path: ${{ steps.spec.outputs.check-path }}
+          mode: ${{ steps.spec.outputs.check-mode }}
+          expected: ${{ steps.spec.outputs.check-expected }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Find or dispatch the bump PR
+        id: pr
+        if: steps.before.outputs.satisfied == 'false'
+        uses: ./.github/actions/chain-find-or-dispatch
+        with:
+          step: go-client
+          repo: ${{ steps.spec.outputs.repo }}
+          workflow: ${{ steps.spec.outputs.workflow }}
+          inputs: ${{ steps.spec.outputs.inputs }}
+          branch: ${{ steps.spec.outputs.branch }}
+          base: ${{ steps.spec.outputs.base }}
+          title: ${{ steps.spec.outputs.title }}
+          required-checks: ${{ steps.spec.outputs.required-checks }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Wait for the release
+        id: release
+        if: steps.pr.outputs.result == 'merged'
+        uses: ./.github/actions/chain-release
+        with:
+          step: go-client
+          repo: ${{ steps.spec.outputs.repo }}
+          sha: ${{ steps.pr.outputs.sha }}
+          release-workflow: ${{ steps.spec.outputs.release-workflow }}
+          required-checks: ${{ steps.spec.outputs.required-checks }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Postcondition after the PR
+        id: after
+        if: steps.pr.outputs.result != ''
+        uses: ./.github/actions/chain-check
+        with:
+          step: go-client
+          repo: ${{ steps.spec.outputs.repo }}
+          ref: ${{ steps.release.outputs.tag || 'latest-release' }}
+          path: ${{ steps.spec.outputs.check-path }}
+          mode: ${{ steps.spec.outputs.check-mode }}
+          expected: ${{ steps.spec.outputs.check-expected }}
+          require: 'true'
+          fail-reason: ${{ steps.pr.outputs.result == 'merged' && 'postcondition failed' || 'workflow succeeded but opened no PR' }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Record result
+        id: result
+        uses: ./.github/actions/chain-result
+        with:
+          step: go-client
+          repo: ${{ steps.spec.outputs.repo }}
+          version: ${{ steps.after.outputs.ref || steps.before.outputs.ref }}
+          version-kind: tag
+          changed: ${{ steps.pr.outputs.result == 'merged' }}
+          link: ${{ steps.release.outputs.url || steps.pr.outputs.url || steps.after.outputs.url || steps.before.outputs.url }}
+
+  encoder:
+    name: encoder (protocol-encoder-go)
+    needs: [plan, flatbuffers]
+    if: needs.plan.outputs.region != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # Shared by both regions: one encoder job at a time across Global and JP.
+    concurrency:
+      group: release-chain-protocol-encoder-go
+      cancel-in-progress: false
+    outputs:
+      version: ${{ steps.result.outputs.version }}
+      changed: ${{ steps.result.outputs.changed }}
+    steps:
+      - name: Check out the chain actions
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - name: Step contract
+        id: spec
+        uses: ./.github/actions/chain-spec
+        with:
+          step: encoder
+          codename: ${{ needs.plan.outputs.codename }}
+          game-version: ${{ needs.plan.outputs.game_version }}
+      - name: Postcondition at the latest release
+        id: before
+        uses: ./.github/actions/chain-check
+        with:
+          step: encoder
+          repo: ${{ steps.spec.outputs.repo }}
+          ref: latest-release
+          path: ${{ steps.spec.outputs.check-path }}
+          mode: ${{ steps.spec.outputs.check-mode }}
+          expected: ${{ steps.spec.outputs.check-expected }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Find or dispatch the table PR
+        id: pr
+        if: steps.before.outputs.satisfied == 'false'
+        uses: ./.github/actions/chain-find-or-dispatch
+        with:
+          step: encoder
+          repo: ${{ steps.spec.outputs.repo }}
+          workflow: ${{ steps.spec.outputs.workflow }}
+          inputs: ${{ steps.spec.outputs.inputs }}
+          branch: ${{ steps.spec.outputs.branch }}
+          base: ${{ steps.spec.outputs.base }}
+          title: ${{ steps.spec.outputs.title }}
+          required-checks: ${{ steps.spec.outputs.required-checks }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Wait for the release
+        id: release
+        if: steps.pr.outputs.result == 'merged'
+        uses: ./.github/actions/chain-release
+        with:
+          step: encoder
+          repo: ${{ steps.spec.outputs.repo }}
+          sha: ${{ steps.pr.outputs.sha }}
+          release-workflow: ${{ steps.spec.outputs.release-workflow }}
+          required-checks: ${{ steps.spec.outputs.required-checks }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Postcondition after the PR
+        id: after
+        if: steps.pr.outputs.result != ''
+        uses: ./.github/actions/chain-check
+        with:
+          step: encoder
+          repo: ${{ steps.spec.outputs.repo }}
+          ref: ${{ steps.release.outputs.tag || 'latest-release' }}
+          path: ${{ steps.spec.outputs.check-path }}
+          mode: ${{ steps.spec.outputs.check-mode }}
+          expected: ${{ steps.spec.outputs.check-expected }}
+          require: 'true'
+          fail-reason: ${{ steps.pr.outputs.result == 'merged' && 'postcondition failed' || 'workflow succeeded but opened no PR' }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Record result
+        id: result
+        uses: ./.github/actions/chain-result
+        with:
+          step: encoder
+          repo: ${{ steps.spec.outputs.repo }}
+          version: ${{ steps.after.outputs.ref || steps.before.outputs.ref }}
+          version-kind: tag
+          changed: ${{ steps.pr.outputs.result == 'merged' }}
+          link: ${{ steps.release.outputs.url || steps.pr.outputs.url || steps.after.outputs.url || steps.before.outputs.url }}
+
+  assets-dumper:
+    name: assets-dumper (assets-dumper)
+    needs: [plan, flatbuffers]
+    if: needs.plan.outputs.region != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # Shared by both regions: their bumps edit the same go.mod.
+    concurrency:
+      group: release-chain-assets-dumper
+      cancel-in-progress: false
+    outputs:
+      version: ${{ steps.result.outputs.version }}
+      changed: ${{ steps.result.outputs.changed }}
+    steps:
+      - name: Check out the chain actions
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+      - name: Step contract
+        id: spec
+        uses: ./.github/actions/chain-spec
+        with:
+          step: assets-dumper
+          codename: ${{ needs.plan.outputs.codename }}
+          flatbuffers-version: ${{ needs.flatbuffers.outputs.version }}
+      - name: Postcondition on master
+        id: before
+        uses: ./.github/actions/chain-check
+        with:
+          step: assets-dumper
+          repo: ${{ steps.spec.outputs.repo }}
+          ref: master
+          path: ${{ steps.spec.outputs.check-path }}
+          mode: ${{ steps.spec.outputs.check-mode }}
+          expected: ${{ steps.spec.outputs.check-expected }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Find or dispatch the bump PR
+        id: pr
+        if: steps.before.outputs.satisfied == 'false'
+        uses: ./.github/actions/chain-find-or-dispatch
+        with:
+          step: assets-dumper
+          repo: ${{ steps.spec.outputs.repo }}
+          workflow: ${{ steps.spec.outputs.workflow }}
+          inputs: ${{ steps.spec.outputs.inputs }}
+          branch: ${{ steps.spec.outputs.branch }}
+          base: ${{ steps.spec.outputs.base }}
+          title: ${{ steps.spec.outputs.title }}
+          required-checks: ${{ steps.spec.outputs.required-checks }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Postcondition after the PR
+        id: after
+        if: steps.pr.outputs.result != ''
+        uses: ./.github/actions/chain-check
+        with:
+          step: assets-dumper
+          repo: ${{ steps.spec.outputs.repo }}
+          ref: ${{ steps.pr.outputs.result == 'merged' && steps.pr.outputs.sha || 'master' }}
+          path: ${{ steps.spec.outputs.check-path }}
+          mode: ${{ steps.spec.outputs.check-mode }}
+          expected: ${{ steps.spec.outputs.check-expected }}
+          require: 'true'
+          fail-reason: ${{ steps.pr.outputs.result == 'merged' && 'postcondition failed' || 'workflow succeeded but opened no PR' }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Record result
+        id: result
+        uses: ./.github/actions/chain-result
+        with:
+          step: assets-dumper
+          repo: ${{ steps.spec.outputs.repo }}
+          version: ${{ steps.after.outputs.ref || steps.before.outputs.ref }}
+          version-kind: commit
+          changed: ${{ steps.pr.outputs.result == 'merged' }}
+          link: ${{ steps.pr.outputs.url || steps.after.outputs.url || steps.before.outputs.url }}
+
+  data:
+    name: data (bluearchive-data)
+    needs: [plan, go-client, encoder, assets-dumper]
+    if: needs.plan.outputs.region != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    concurrency:
+      group: release-chain-${{ needs.plan.outputs.region }}-data
+      cancel-in-progress: false
+    outputs:
+      version: ${{ steps.result.outputs.version }}
+      changed: ${{ steps.result.outputs.changed }}
+    steps:
+      - name: Check out the chain actions
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          sparse-checkout: .github/actions
+          persist-credentials: false
+
+      # Key tool first: key-tools/<codename>.txt on master must hold the go client tag.
+      - name: Key tool contract
+        id: key-spec
+        uses: ./.github/actions/chain-spec
+        with:
+          step: key-tool
+          codename: ${{ needs.plan.outputs.codename }}
+          key-tool-version: ${{ needs.go-client.outputs.version }}
+      - name: Key tool pin on master
+        id: key-before
+        uses: ./.github/actions/chain-check
+        with:
+          step: data
+          repo: ${{ steps.key-spec.outputs.repo }}
+          ref: master
+          path: ${{ steps.key-spec.outputs.check-path }}
+          mode: ${{ steps.key-spec.outputs.check-mode }}
+          expected: ${{ steps.key-spec.outputs.check-expected }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Find or dispatch the key tool PR
+        id: key-pr
+        if: steps.key-before.outputs.satisfied == 'false'
+        uses: ./.github/actions/chain-find-or-dispatch
+        with:
+          step: data
+          repo: ${{ steps.key-spec.outputs.repo }}
+          workflow: ${{ steps.key-spec.outputs.workflow }}
+          inputs: ${{ steps.key-spec.outputs.inputs }}
+          branch: ${{ steps.key-spec.outputs.branch }}
+          base: ${{ steps.key-spec.outputs.base }}
+          title: ${{ steps.key-spec.outputs.title }}
+          required-checks: ${{ steps.key-spec.outputs.required-checks }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Key tool pin after the PR
+        id: key-after
+        if: steps.key-pr.outputs.result != ''
+        uses: ./.github/actions/chain-check
+        with:
+          step: data
+          repo: ${{ steps.key-spec.outputs.repo }}
+          ref: master
+          path: ${{ steps.key-spec.outputs.check-path }}
+          mode: ${{ steps.key-spec.outputs.check-mode }}
+          expected: ${{ steps.key-spec.outputs.check-expected }}
+          require: 'true'
+          fail-reason: ${{ steps.key-pr.outputs.result == 'merged' && 'key tool postcondition failed' || 'key tool workflow succeeded but opened no PR' }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+
+      # Then the region's data workflow with the exact client version and assets-dumper commit.
+      - name: Data run contract
+        id: run-spec
+        uses: ./.github/actions/chain-spec
+        with:
+          step: data-run
+          codename: ${{ needs.plan.outputs.codename }}
+          region: ${{ needs.plan.outputs.region }}
+          game-version: ${{ needs.plan.outputs.game_version }}
+          assets-dumper-commit: ${{ needs.assets-dumper.outputs.version }}
+      - name: Run the data workflow
+        id: run
+        uses: ./.github/actions/chain-run
+        with:
+          step: data
+          repo: ${{ steps.run-spec.outputs.repo }}
+          workflow: ${{ steps.run-spec.outputs.workflow }}
+          inputs: ${{ steps.run-spec.outputs.inputs }}
+          on-cancelled: retry
+          artifact: release-chain-result
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Data result contract
+        id: data-spec
+        uses: ./.github/actions/chain-spec
+        with:
+          step: data-result
+          codename: ${{ needs.plan.outputs.codename }}
+          region: ${{ needs.plan.outputs.region }}
+          game-version: ${{ needs.plan.outputs.game_version }}
+          result-dir: ${{ steps.run.outputs.artifact-dir }}
+
+      # skip == true: the version file on master must already hold R.
+      - name: Version file after a skipped run
+        id: skipped
+        if: steps.data-spec.outputs.skip == 'true'
+        uses: ./.github/actions/chain-check
+        with:
+          step: data
+          repo: ${{ steps.data-spec.outputs.repo }}
+          ref: master
+          path: ${{ steps.data-spec.outputs.check-path }}
+          mode: ${{ steps.data-spec.outputs.check-mode }}
+          expected: ${{ steps.data-spec.outputs.check-expected }}
+          require: 'true'
+          fail-reason: data workflow skipped but the version file does not hold its resource version
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+
+      # skip == false: the data PR (into the region branch) is merged before the version PR.
+      - name: Merge the data PR
+        id: data-pr
+        if: steps.data-spec.outputs.skip == 'false'
+        uses: ./.github/actions/chain-find-or-dispatch
+        with:
+          step: data
+          repo: ${{ steps.data-spec.outputs.repo }}
+          branch: ${{ steps.data-spec.outputs.branch }}
+          base: ${{ steps.data-spec.outputs.base }}
+          required-checks: ${{ steps.data-spec.outputs.required-checks }}
+          missing-reason: data workflow opened no PR
+          missing-url: ${{ steps.run.outputs.url }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Merge the version PR
+        id: version-pr
+        if: steps.data-spec.outputs.skip == 'false'
+        uses: ./.github/actions/chain-find-or-dispatch
+        with:
+          step: data
+          repo: ${{ steps.data-spec.outputs.repo }}
+          branch: ${{ steps.data-spec.outputs.version-branch }}
+          base: ${{ steps.data-spec.outputs.version-base }}
+          required-checks: ${{ steps.data-spec.outputs.version-required-checks }}
+          missing-reason: data workflow opened no PR
+          missing-url: ${{ steps.run.outputs.url }}
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Version file after the PRs
+        id: after
+        if: steps.data-spec.outputs.skip == 'false'
+        uses: ./.github/actions/chain-check
+        with:
+          step: data
+          repo: ${{ steps.data-spec.outputs.repo }}
+          ref: master
+          path: ${{ steps.data-spec.outputs.check-path }}
+          mode: ${{ steps.data-spec.outputs.check-mode }}
+          expected: ${{ steps.data-spec.outputs.check-expected }}
+          require: 'true'
+          fail-reason: postcondition failed
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+      - name: Record result
+        id: result
+        uses: ./.github/actions/chain-result
+        with:
+          step: data
+          repo: ${{ steps.data-spec.outputs.repo }}
+          version: ${{ steps.data-spec.outputs.resource-version }}
+          version-kind: resource
+          changed: ${{ steps.data-spec.outputs.skip == 'false' }}
+          link: ${{ steps.version-pr.outputs.url || steps.run.outputs.url }}

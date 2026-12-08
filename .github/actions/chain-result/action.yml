@@ -1,0 +1,48 @@
+name: Chain result
+description: >-
+  Validate a release-chain step's result, set its version and changed outputs,
+  and add its row to the job summary.
+
+inputs:
+  step:
+    description: Chain step
+    required: true
+  repo:
+    description: Repository name under arisu-archive
+    required: true
+  version:
+    description: The step's version (release tag, commit SHA or resource version)
+    required: true
+  version-kind:
+    description: tag, commit or resource
+    required: true
+  changed:
+    description: true when this run merged a change, false when the postcondition already held
+    required: true
+  link:
+    description: PR, run, release or file URL for the summary
+    required: false
+    default: ''
+
+outputs:
+  version:
+    description: The validated version
+    value: ${{ steps.result.outputs.version }}
+  changed:
+    description: true or false
+    value: ${{ steps.result.outputs.changed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Record result
+      id: result
+      shell: bash
+      env:
+        STEP: ${{ inputs.step }}
+        REPO: ${{ inputs.repo }}
+        VERSION: ${{ inputs.version }}
+        VERSION_KIND: ${{ inputs.version-kind }}
+        CHANGED: ${{ inputs.changed }}
+        LINK: ${{ inputs.link }}
+      run: bash "$GITHUB_ACTION_PATH/result.sh"

@@ -1,0 +1,115 @@
+name: Chain run
+description: >-
+  Release-chain "run": dispatch a workflow of an arisu-archive repository on
+  master and wait for that run, with a fresh App token before each wait.
+  Optionally download one artifact of the successful run.
+
+inputs:
+  step:
+    description: Chain step, for messages
+    required: true
+  repo:
+    description: Repository name under arisu-archive
+    required: true
+  workflow:
+    description: Workflow file to dispatch
+    required: true
+  inputs:
+    description: Dispatch inputs as a JSON object of strings
+    required: true
+  on-cancelled:
+    description: >-
+      What a cancelled run does: fail, report (conclusion=cancelled), or retry
+      (dispatch once more; a second cancel fails, design D16)
+    required: false
+    default: fail
+  artifact:
+    description: Name of an artifact to download from the successful run ('' for none)
+    required: false
+    default: ''
+  client-id:
+    description: Client ID of the release-chain GitHub App
+    required: true
+  private-key:
+    description: Private key of the release-chain GitHub App
+    required: true
+
+outputs:
+  conclusion:
+    description: success, or cancelled with on-cancelled report
+    value: ${{ steps.run2.outputs.conclusion || steps.run1.outputs.conclusion }}
+  run-id:
+    description: Id of the last dispatched run
+    value: ${{ steps.run2.outputs.run-id || steps.run1.outputs.run-id }}
+  url:
+    description: URL of the last dispatched run
+    value: ${{ steps.run2.outputs.url || steps.run1.outputs.url }}
+  artifact-dir:
+    description: Directory holding the downloaded artifact
+    value: ${{ steps.download.outputs.artifact-dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Mint token
+      id: token1
+      uses: ./.github/actions/chain-token
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        repo: ${{ inputs.repo }}
+
+    - name: Dispatch and wait
+      id: run1
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token1.outputs.token }}
+        STEP: ${{ inputs.step }}
+        REPO: ${{ inputs.repo }}
+        WORKFLOW: ${{ inputs.workflow }}
+        INPUTS: ${{ inputs.inputs }}
+        ON_CANCELLED: ${{ inputs.on-cancelled == 'retry' && 'report' || inputs.on-cancelled }}
+      run: bash "$GITHUB_ACTION_PATH/run.sh"
+
+    - name: Mint token for the re-dispatch
+      id: token2
+      if: steps.run1.outputs.conclusion == 'cancelled' && inputs.on-cancelled == 'retry'
+      uses: ./.github/actions/chain-token
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        repo: ${{ inputs.repo }}
+
+    - name: Dispatch once more and wait
+      id: run2
+      if: steps.run1.outputs.conclusion == 'cancelled' && inputs.on-cancelled == 'retry'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token2.outputs.token }}
+        STEP: ${{ inputs.step }}
+        REPO: ${{ inputs.repo }}
+        WORKFLOW: ${{ inputs.workflow }}
+        INPUTS: ${{ inputs.inputs }}
+        ON_CANCELLED: fail
+      run: bash "$GITHUB_ACTION_PATH/run.sh"
+
+    - name: Mint token for the artifact
+      id: token3
+      if: inputs.artifact != '' && (steps.run2.outputs.conclusion || steps.run1.outputs.conclusion) == 'success'
+      uses: ./.github/actions/chain-token
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        repo: ${{ inputs.repo }}
+
+    - name: Download artifact
+      id: download
+      if: inputs.artifact != '' && (steps.run2.outputs.conclusion || steps.run1.outputs.conclusion) == 'success'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token3.outputs.token }}
+        STEP: ${{ inputs.step }}
+        REPO: ${{ inputs.repo }}
+        RUN_ID: ${{ steps.run2.outputs.run-id || steps.run1.outputs.run-id }}
+        ARTIFACT: ${{ inputs.artifact }}
+      run: bash "$GITHUB_ACTION_PATH/download.sh"
