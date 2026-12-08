@@ -152,12 +152,29 @@ class WorkflowTests(unittest.TestCase):
         ):
             self.assertIn(perm_line, text)
 
-        for repo in EXPECTED_DOCTOR_REPOS:
-            self.assertGreaterEqual(
-                text.count(repo),
-                2,
-                msg=f"Expected {repo} in both token repositories list and verification list",
-            )
+        token_repos_match = re.search(
+            r"^\s*repositories:\s*\|\s*\n((?:\s+[A-Za-z0-9_.-]+\s*\n)+)",
+            text,
+            re.MULTILINE,
+        )
+        self.assertIsNotNone(token_repos_match, "repositories block not found in doctor workflow")
+        token_repos = sorted(
+            line.strip() for line in token_repos_match.group(1).splitlines() if line.strip()
+        )
+        self.assertEqual(token_repos, EXPECTED_DOCTOR_REPOS)
+
+        expected_heredoc_match = re.search(
+            r"expected=\$\(sort <<'EOF'\n(.*?)\n\s*EOF\b",
+            text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(
+            expected_heredoc_match, "expected repository heredoc not found in doctor workflow"
+        )
+        heredoc_repos = sorted(
+            line.strip() for line in expected_heredoc_match.group(1).splitlines() if line.strip()
+        )
+        self.assertEqual(heredoc_repos, EXPECTED_DOCTOR_REPOS)
 
         self.assertIn(
             "gh api installation/repositories --paginate --jq '.repositories[].name'",

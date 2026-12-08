@@ -30,6 +30,10 @@ if len(args) >= 4 and args[0] == "s3" and args[1] == "cp":
 with open(log_path, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({"args": args, "content_b64": content_b64}) + "\\n")
 
+if len(args) >= 4 and args[0] == "s3" and args[1] == "cp" and not os.path.isfile(args[2]):
+    sys.stderr.write(f"fatal error: An error occurred (404) when calling s3 cp: {args[2]} not found\\n")
+    sys.exit(1)
+
 if fail_on and any(fail_on in a for a in args):
     sys.stderr.write(f"simulated aws failure on {fail_on}\\n")
     sys.exit(1)
@@ -185,6 +189,57 @@ class UploadScriptTests(unittest.TestCase):
         proc, calls = self.run_upload(["com.nexon.bluearchive", "1.96.484093"])
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(calls, [])
+
+    def test_invalid_package_exits_2_before_any_upload(self) -> None:
+        for bad_pkg in ("", "../bad", "a/b", "com.nexon bluearchive", ".", ".."):
+            with self.subTest(bad_pkg=bad_pkg):
+                self.aws_log.unlink(missing_ok=True)
+                proc, calls = self.run_upload([bad_pkg, "1.96.484093", "./offset.txt"])
+                self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
+                self.assertEqual(calls, [])
+
+    def test_nonexistent_file_exits_2_before_any_upload(self) -> None:
+        for file_args in (
+            ["./does-not-exist.zip"],
+            ["./offset.txt", "./does-not-exist.zip"],
+            ["./offset.txt", ""],
+        ):
+            with self.subTest(file_args=file_args):
+                self.aws_log.unlink(missing_ok=True)
+                (self.workdir / "version.txt").unlink(missing_ok=True)
+                proc, calls = self.run_upload(
+                    ["com.nexon.bluearchive", "1.96.484093", *file_args]
+                )
+                self.assertEqual(proc.returncode, 2, msg=proc.stdout + proc.stderr)
+                self.assertEqual(calls, [])
+                self.assertFalse((self.workdir / "version.txt").exists())
+
+    def test_files_with_spaces_upload_intact_before_version_txt(self) -> None:
+        spaced_dir = self.workdir / "sub dir"
+        spaced_dir.mkdir()
+        spaced_file = spaced_dir / "my asset file.txt"
+        spaced_file.write_text("spaced payload", encoding="utf-8")
+
+        proc, calls = self.run_upload(
+            ["com.nexon.bluearchive", "1.96.484093", "./offset.txt", "./sub dir/my asset file.txt"]
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(
+            calls[1]["args"],
+            [
+                "s3",
+                "cp",
+                "./sub dir/my asset file.txt",
+                "s3://bluearchive/com.nexon.bluearchive/1.96.484093/my asset file.txt",
+            ],
+        )
+        self.assertEqual(base64.b64decode(calls[1]["content_b64"]), b"spaced payload")
+        self.assertEqual(
+            calls[-1]["args"][3],
+            "s3://bluearchive/com.nexon.bluearchive/version.txt",
+        )
+        self.assertEqual(base64.b64decode(calls[-1]["content_b64"]), b"1.96.484093")
 
 
 if __name__ == "__main__":

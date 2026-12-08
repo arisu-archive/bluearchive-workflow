@@ -202,7 +202,7 @@ class ExtractVersionTests(unittest.TestCase):
 
     def test_http_200_with_trailing_newline_compares_equal(self) -> None:
         self.write_output_json([{"version": "1.96.484093"}])
-        for suffix in ("\n", "\r\n", ""):
+        for suffix in ("\n", "\r\n", "\r", ""):
             with self.subTest(suffix=repr(suffix)):
                 self.github_output.write_text("", encoding="utf-8")
                 proc, outputs, _ = self.run_script(
@@ -318,6 +318,19 @@ class ExtractVersionTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(outputs.get("skip"), "true")
+
+    def test_blacklist_non_matching_proceeds(self) -> None:
+        self.write_output_json([{"version": "1.96.484093"}])
+        proc, outputs, _ = self.run_script(
+            blacklist="1.95.400000,1.96.400000",
+            extra_env={
+                "STUB_CURL_STATUS": "200",
+                "STUB_CURL_BODY": "1.96.474931",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertEqual(outputs.get("version"), "1.96.484093")
+        self.assertEqual(outputs.get("skip"), "false")
 
     def test_version_base_url_with_real_curl(self) -> None:
         responses: dict[str, tuple[int, bytes]] = {

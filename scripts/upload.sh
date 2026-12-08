@@ -12,8 +12,11 @@ package_name=$1
 version=$2
 shift 2
 
-if [ -z "$package_name" ]; then
-    echo "::error title=Invalid Package::Package name must not be empty" >&2
+if [ -z "$package_name" ] || [[ "$package_name" == */* || "$package_name" == *[[:space:]]* || "$package_name" == "." || "$package_name" == ".." ]]; then
+    sanitized="${package_name//$'\r'/ }"
+    sanitized="${sanitized//$'\n'/ }"
+    sanitized="${sanitized:0:200}"
+    echo "::error title=Invalid Package::Invalid package name for upload: ${sanitized}" >&2
     exit 2
 fi
 
@@ -24,6 +27,16 @@ if [[ ! "$version" =~ $VERSION_REGEX ]]; then
     echo "::error title=Invalid Version::Invalid game version for upload: ${sanitized}" >&2
     exit 2
 fi
+
+for file in "$@"; do
+    if [ -z "$file" ] || [ ! -f "$file" ]; then
+        sanitized="${file//$'\r'/ }"
+        sanitized="${sanitized//$'\n'/ }"
+        sanitized="${sanitized:0:200}"
+        echo "::error title=Missing File::Upload file not found: ${sanitized}" >&2
+        exit 2
+    fi
+done
 
 for file in "$@"; do
     name=$(basename -- "$file")
