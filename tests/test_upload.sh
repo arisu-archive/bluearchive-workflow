@@ -51,6 +51,8 @@ exit 0
 EOF
 chmod +x "$BIN_DIR/aws"
 
+unset TEST_AWS_FAIL_ON
+
 PASS_COUNT=0
 FAIL_COUNT=0
 CASE_SEQ=0
@@ -148,12 +150,12 @@ assert_calls_match_expected() {
 assert_version_content_exact() {
     local expected_version=$1
     if ! grep -Fxq -- "VERSION_CONTENT:${expected_version}<END>" "$LAST_AWS_LOG"; then
-        fail "uploaded version.txt content did not match exact '${expected_version}' without trailing newline"
+        fail "uploaded version.txt content did not match exact '${expected_version}' without trailing newline" || return 1
     fi
     local expected_file="$LAST_CASE_DIR/expected_version.txt"
     printf '%s' "$expected_version" > "$expected_file"
     if ! cmp -s "$expected_file" "$LAST_CASE_DIR/version.txt"; then
-        fail "local ./version.txt bytes did not match exact '${expected_version}' without trailing newline"
+        fail "local ./version.txt bytes did not match exact '${expected_version}' without trailing newline" || return 1
     fi
 }
 
@@ -162,7 +164,7 @@ run_case() {
     shift
     local err_file="$TMPDIR_ROOT/case_err.txt"
     : > "$err_file"
-    if "$@" 2>"$err_file"; then
+    if "$@" 2>"$err_file" && [ ! -s "$err_file" ]; then
         printf 'ok - %s\n' "$name"
         PASS_COUNT=$((PASS_COUNT + 1))
     else
@@ -242,15 +244,15 @@ case_failure_on_decompiled_zip_stops_before_version_txt() {
     assert_rc_ne_zero || return 1
     assert_call_count 5 || return 1
     if grep -Fq -- "version.txt" "$LAST_AWS_LOG"; then
-        fail "version.txt must not be uploaded after decompiled.zip failure"
+        fail "version.txt must not be uploaded after decompiled.zip failure" || return 1
     fi
     if grep -Fq -- "key.pem" "$LAST_AWS_LOG"; then
-        fail "key.pem must not be uploaded after decompiled.zip failure"
+        fail "key.pem must not be uploaded after decompiled.zip failure" || return 1
     fi
     local last_call
     last_call=$(tail -n 1 "$LAST_CALLS_FILE")
     if [ "$last_call" != $'CALL\ts3\tcp\t./decompiled.zip\ts3://bluearchive/com.nexon.bluearchive/1.96.484093/decompiled.zip' ]; then
-        fail "expected last aws call to be decompiled.zip, got: $last_call"
+        fail "expected last aws call to be decompiled.zip, got: $last_call" || return 1
     fi
 }
 
@@ -262,7 +264,7 @@ case_invalid_version_exits_2_without_aws_call() {
         assert_rc_eq 2 || return 1
         assert_no_aws_calls || return 1
         if [ -e "$LAST_CASE_DIR/version.txt" ]; then
-            fail "version.txt must not be created on invalid version"
+            fail "version.txt must not be created on invalid version" || return 1
         fi
     done
 }
@@ -281,6 +283,9 @@ case_invalid_package_exits_2_without_aws_call() {
         TEST_AWS_FAIL_ON="" run_upload "$bad_pkg" "1.96.484093" "./offset.txt"
         assert_rc_eq 2 || return 1
         assert_no_aws_calls || return 1
+        if [ -e "$LAST_CASE_DIR/version.txt" ]; then
+            fail "version.txt must not be created on invalid package" || return 1
+        fi
     done
 }
 
@@ -290,7 +295,7 @@ case_nonexistent_file_exits_2_without_aws_call() {
     assert_rc_eq 2 || return 1
     assert_no_aws_calls || return 1
     if [ -e "$LAST_CASE_DIR/version.txt" ]; then
-        fail "version.txt must not be created when file is missing"
+        fail "version.txt must not be created when file is missing" || return 1
     fi
 
     setup_case_dir
@@ -298,7 +303,7 @@ case_nonexistent_file_exits_2_without_aws_call() {
     assert_rc_eq 2 || return 1
     assert_no_aws_calls || return 1
     if [ -e "$LAST_CASE_DIR/version.txt" ]; then
-        fail "version.txt must not be created when second file is missing"
+        fail "version.txt must not be created when second file is missing" || return 1
     fi
 
     setup_case_dir
@@ -306,7 +311,7 @@ case_nonexistent_file_exits_2_without_aws_call() {
     assert_rc_eq 2 || return 1
     assert_no_aws_calls || return 1
     if [ -e "$LAST_CASE_DIR/version.txt" ]; then
-        fail "version.txt must not be created when empty file argument is given"
+        fail "version.txt must not be created when empty file argument is given" || return 1
     fi
 }
 

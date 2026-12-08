@@ -20,7 +20,7 @@ if [ -n "${STUB_CURL_LOG:-}" ]; then
         for arg in "$@"; do
             printf '\t%s' "$arg"
         done
-        printf '\n'
+        printf '\t\n'
     } >> "$STUB_CURL_LOG"
 fi
 
@@ -91,6 +91,8 @@ exit 0
 EOF
 chmod +x "$BIN_DIR/curl"
 
+unset TEST_VERSION_BASE_URL TEST_CURL_STATUS TEST_CURL_BODY TEST_CURL_EXIT
+
 PASS_COUNT=0
 FAIL_COUNT=0
 CASE_SEQ=0
@@ -133,23 +135,20 @@ run_extract() {
     LAST_RC=0
     (
         cd "$case_dir"
+        export PATH="$BIN_DIR:$PATH"
+        export GITHUB_OUTPUT="$LAST_GH_OUTPUT"
+        export STUB_CURL_LOG="$LAST_CURL_LOG"
+        export STUB_CURL_STATUS="$curl_status"
+        export STUB_CURL_BODY="$curl_body"
+        export STUB_CURL_EXIT="$curl_exit"
+        if [ "$base_url" = "__UNSET__" ]; then
+            unset VERSION_BASE_URL
+        else
+            export VERSION_BASE_URL="$base_url"
+        fi
         if [ -n "$blacklist" ]; then
-            PATH="$BIN_DIR:$PATH" \
-            GITHUB_OUTPUT="$LAST_GH_OUTPUT" \
-            VERSION_BASE_URL="$base_url" \
-            STUB_CURL_LOG="$LAST_CURL_LOG" \
-            STUB_CURL_STATUS="$curl_status" \
-            STUB_CURL_BODY="$curl_body" \
-            STUB_CURL_EXIT="$curl_exit" \
             bash "$SCRIPT_PATH" "$package" "$force_update" "$blacklist"
         else
-            PATH="$BIN_DIR:$PATH" \
-            GITHUB_OUTPUT="$LAST_GH_OUTPUT" \
-            VERSION_BASE_URL="$base_url" \
-            STUB_CURL_LOG="$LAST_CURL_LOG" \
-            STUB_CURL_STATUS="$curl_status" \
-            STUB_CURL_BODY="$curl_body" \
-            STUB_CURL_EXIT="$curl_exit" \
             bash "$SCRIPT_PATH" "$package" "$force_update"
         fi
     ) >"$LAST_COMBINED" 2>&1 || LAST_RC=$?
@@ -218,7 +217,7 @@ run_case() {
     shift
     local err_file="$TMPDIR_ROOT/case_err.txt"
     : > "$err_file"
-    if "$@" 2>"$err_file"; then
+    if "$@" 2>"$err_file" && [ ! -s "$err_file" ]; then
         printf 'ok - %s\n' "$name"
         PASS_COUNT=$((PASS_COUNT + 1))
     else
@@ -247,7 +246,7 @@ case_http_522_fails_without_skip_false() {
     assert_curl_arg_pair_or_flag $'\t--retry-all-errors\t' || return 1
     assert_curl_arg_pair_or_flag $'\t--connect-timeout\t15\t' || return 1
     assert_curl_arg_pair_or_flag $'\t--max-time\t60\t' || return 1
-    assert_curl_arg_pair_or_flag $'\thttps://stub.invalid/com.nexon.bluearchive/version.txt' || return 1
+    assert_curl_arg_pair_or_flag $'\thttps://stub.invalid/com.nexon.bluearchive/version.txt\t' || return 1
 }
 
 case_http_200_html_body_fails() {
@@ -259,6 +258,7 @@ case_http_200_html_body_fails() {
     assert_rc_ne_zero || return 1
     assert_gh_no_line "skip=false" || return 1
     assert_output_contains "::error" || return 1
+    assert_curl_call_count 1 || return 1
 }
 
 case_http_200_empty_body_fails() {
@@ -270,6 +270,7 @@ case_http_200_empty_body_fails() {
     assert_rc_ne_zero || return 1
     assert_gh_no_line "skip=false" || return 1
     assert_output_contains "::error" || return 1
+    assert_curl_call_count 1 || return 1
 }
 
 case_http_200_multiline_body_fails() {
@@ -281,6 +282,7 @@ case_http_200_multiline_body_fails() {
     assert_rc_ne_zero || return 1
     assert_gh_no_line "skip=false" || return 1
     assert_output_contains "::error" || return 1
+    assert_curl_call_count 1 || return 1
 }
 
 case_http_404_proceeds() {
@@ -292,6 +294,7 @@ case_http_404_proceeds() {
     assert_rc_eq 0 || return 1
     assert_gh_has_line "version=1.96.484093" || return 1
     assert_gh_has_line "skip=false" || return 1
+    assert_curl_call_count 1 || return 1
 }
 
 case_http_200_same_version_trailing_lf_skips() {
@@ -303,6 +306,8 @@ case_http_200_same_version_trailing_lf_skips() {
     assert_rc_eq 0 || return 1
     assert_gh_has_line "version=1.96.484093" || return 1
     assert_gh_has_line "skip=true" || return 1
+    assert_gh_no_line "skip=false" || return 1
+    assert_curl_call_count 1 || return 1
 }
 
 case_http_200_same_version_crlf_cr_or_none_skips() {
@@ -316,6 +321,8 @@ case_http_200_same_version_crlf_cr_or_none_skips() {
         assert_rc_eq 0 || return 1
         assert_gh_has_line "version=1.96.484093" || return 1
         assert_gh_has_line "skip=true" || return 1
+        assert_gh_no_line "skip=false" || return 1
+        assert_curl_call_count 1 || return 1
     done
 }
 
@@ -328,6 +335,7 @@ case_http_200_different_version_proceeds() {
     assert_rc_eq 0 || return 1
     assert_gh_has_line "version=1.96.484093" || return 1
     assert_gh_has_line "skip=false" || return 1
+    assert_curl_call_count 1 || return 1
 }
 
 case_http_500_fails() {
@@ -339,6 +347,7 @@ case_http_500_fails() {
     assert_rc_ne_zero || return 1
     assert_gh_no_line "skip=false" || return 1
     assert_output_contains "::error" || return 1
+    assert_curl_call_count 1 || return 1
 }
 
 case_curl_network_error_fails() {
@@ -350,6 +359,7 @@ case_curl_network_error_fails() {
     assert_rc_ne_zero || return 1
     assert_gh_no_line "skip=false" || return 1
     assert_output_contains "::error" || return 1
+    assert_curl_call_count 1 || return 1
 }
 
 case_crawler_empty_array_skips() {
@@ -360,6 +370,7 @@ case_crawler_empty_array_skips() {
 
     assert_rc_eq 0 || return 1
     assert_gh_has_line "skip=true" || return 1
+    assert_gh_no_line "skip=false" || return 1
     assert_curl_not_called || return 1
 }
 
@@ -371,6 +382,7 @@ case_crawler_empty_version_skips() {
 
     assert_rc_eq 0 || return 1
     assert_gh_has_line "skip=true" || return 1
+    assert_gh_no_line "skip=false" || return 1
     assert_curl_not_called || return 1
 }
 
@@ -382,6 +394,7 @@ case_missing_output_json_skips() {
 
     assert_rc_eq 0 || return 1
     assert_gh_has_line "skip=true" || return 1
+    assert_gh_no_line "skip=false" || return 1
     assert_curl_not_called || return 1
 }
 
@@ -396,6 +409,7 @@ case_crawler_invalid_version_fails() {
 
             assert_rc_ne_zero || return 1
             assert_gh_no_line "skip=false" || return 1
+            assert_output_contains "::error" || return 1
             assert_curl_not_called || return 1
         done
     done
@@ -421,6 +435,8 @@ case_blacklist_matching_version_skips() {
 
     assert_rc_eq 0 || return 1
     assert_gh_has_line "skip=true" || return 1
+    assert_gh_no_line "skip=false" || return 1
+    assert_curl_call_count 1 || return 1
 
     TEST_CURL_STATUS=404 \
     TEST_CURL_BODY="Not Found" \
@@ -429,6 +445,8 @@ case_blacklist_matching_version_skips() {
 
     assert_rc_eq 0 || return 1
     assert_gh_has_line "skip=true" || return 1
+    assert_gh_no_line "skip=false" || return 1
+    assert_curl_call_count 1 || return 1
 }
 
 case_blacklist_non_matching_proceeds() {
@@ -440,6 +458,7 @@ case_blacklist_non_matching_proceeds() {
     assert_rc_eq 0 || return 1
     assert_gh_has_line "version=1.96.484093" || return 1
     assert_gh_has_line "skip=false" || return 1
+    assert_curl_call_count 1 || return 1
 }
 
 case_version_base_url_trailing_slash_normalized() {
@@ -451,7 +470,23 @@ case_version_base_url_trailing_slash_normalized() {
 
     assert_rc_eq 0 || return 1
     assert_gh_has_line "skip=true" || return 1
-    assert_curl_arg_pair_or_flag $'\thttps://stub.invalid/prefix/com.nexon.bluearchive/version.txt' || return 1
+    assert_gh_no_line "skip=false" || return 1
+    assert_curl_call_count 1 || return 1
+    assert_curl_arg_pair_or_flag $'\thttps://stub.invalid/prefix/com.nexon.bluearchive/version.txt\t' || return 1
+}
+
+case_version_base_url_default_used_when_unset() {
+    TEST_CURL_STATUS=200 \
+    TEST_CURL_BODY=$'1.96.484093\n' \
+    TEST_CURL_EXIT="" \
+    TEST_VERSION_BASE_URL="__UNSET__" \
+    run_extract '[{"version":"1.96.484093"}]' "com.nexon.bluearchive" "false"
+
+    assert_rc_eq 0 || return 1
+    assert_gh_has_line "skip=true" || return 1
+    assert_gh_no_line "skip=false" || return 1
+    assert_curl_call_count 1 || return 1
+    assert_curl_arg_pair_or_flag $'\thttps://ba.pokeguy.dev/com.nexon.bluearchive/version.txt\t' || return 1
 }
 
 run_case "http_522_fails_without_skip_false" case_http_522_fails_without_skip_false
@@ -472,6 +507,7 @@ run_case "force_update_skips_version_check" case_force_update_skips_version_chec
 run_case "blacklist_matching_version_skips" case_blacklist_matching_version_skips
 run_case "blacklist_non_matching_proceeds" case_blacklist_non_matching_proceeds
 run_case "version_base_url_trailing_slash_normalized" case_version_base_url_trailing_slash_normalized
+run_case "version_base_url_default_used_when_unset" case_version_base_url_default_used_when_unset
 
 printf 'Summary: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
