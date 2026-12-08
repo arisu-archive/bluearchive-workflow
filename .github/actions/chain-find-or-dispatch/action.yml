@@ -1,0 +1,180 @@
+name: Chain find or dispatch
+description: >-
+  Release-chain "find-or-dispatch" (design D1, D2, D16): look up the newest PR on
+  the step's branch and base. Merged -> its merge commit. Open -> gate-and-merge.
+  None or closed -> dispatch the step's workflow on master and wait, look up
+  again; a cancelled run is looked up again and dispatched once more, a second
+  cancel fails. With workflow '' nothing is dispatched and a missing PR fails.
+
+inputs:
+  step:
+    description: Chain step, for messages
+    required: true
+  repo:
+    description: Repository name under arisu-archive
+    required: true
+  workflow:
+    description: Workflow file to dispatch ('' to only find an existing PR)
+    required: false
+    default: ''
+  inputs:
+    description: Dispatch inputs as a JSON object of strings
+    required: false
+    default: '{}'
+  branch:
+    description: The PR's exact head branch
+    required: true
+  base:
+    description: The PR's base branch
+    required: true
+  title:
+    description: Squash subject before " (#<n>)" ('' uses the PR's own title)
+    required: false
+    default: ''
+  required-checks:
+    description: Required check names as a JSON array ([] for none)
+    required: true
+  missing-reason:
+    description: Failure reason when no PR exists and workflow is ''
+    required: false
+    default: no PR found
+  missing-url:
+    description: Link printed with missing-reason
+    required: false
+    default: ''
+  client-id:
+    description: Client ID of the release-chain GitHub App
+    required: true
+  private-key:
+    description: Private key of the release-chain GitHub App
+    required: true
+
+outputs:
+  result:
+    description: merged (sha is the merge commit) or no-pr (the dispatched run succeeded without a PR)
+    value: ${{ steps.pick.outputs.result }}
+  sha:
+    description: Merge commit SHA when result is merged
+    value: ${{ steps.gate.outputs.sha || steps.pick.outputs.sha }}
+  url:
+    description: PR URL, or the run URL when result is no-pr
+    value: ${{ steps.gate.outputs.url || steps.pick.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Mint token
+      id: token1
+      uses: ./.github/actions/chain-token
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        repo: ${{ inputs.repo }}
+
+    - name: Look up the PR
+      id: lookup1
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token1.outputs.token }}
+        STEP: ${{ inputs.step }}
+        REPO: ${{ inputs.repo }}
+        BRANCH: ${{ inputs.branch }}
+        BASE: ${{ inputs.base }}
+      run: bash "$GITHUB_ACTION_PATH/lookup.sh"
+
+    - name: Dispatch and wait
+      id: run1
+      if: steps.lookup1.outputs.state == 'none' && inputs.workflow != ''
+      uses: ./.github/actions/chain-run
+      with:
+        step: ${{ inputs.step }}
+        repo: ${{ inputs.repo }}
+        workflow: ${{ inputs.workflow }}
+        inputs: ${{ inputs.inputs }}
+        on-cancelled: report
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+
+    - name: Mint token after the run
+      id: token2
+      if: steps.run1.outputs.conclusion != ''
+      uses: ./.github/actions/chain-token
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        repo: ${{ inputs.repo }}
+
+    - name: Look up the PR after the run
+      id: lookup2
+      if: steps.run1.outputs.conclusion != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token2.outputs.token }}
+        STEP: ${{ inputs.step }}
+        REPO: ${{ inputs.repo }}
+        BRANCH: ${{ inputs.branch }}
+        BASE: ${{ inputs.base }}
+      run: bash "$GITHUB_ACTION_PATH/lookup.sh"
+
+    - name: Dispatch once more after a cancelled run and wait
+      id: run2
+      if: steps.run1.outputs.conclusion == 'cancelled' && steps.lookup2.outputs.state == 'none'
+      uses: ./.github/actions/chain-run
+      with:
+        step: ${{ inputs.step }}
+        repo: ${{ inputs.repo }}
+        workflow: ${{ inputs.workflow }}
+        inputs: ${{ inputs.inputs }}
+        on-cancelled: fail
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+
+    - name: Mint token after the second run
+      id: token3
+      if: steps.run2.outputs.conclusion != ''
+      uses: ./.github/actions/chain-token
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        repo: ${{ inputs.repo }}
+
+    - name: Look up the PR after the second run
+      id: lookup3
+      if: steps.run2.outputs.conclusion != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token3.outputs.token }}
+        STEP: ${{ inputs.step }}
+        REPO: ${{ inputs.repo }}
+        BRANCH: ${{ inputs.branch }}
+        BASE: ${{ inputs.base }}
+      run: bash "$GITHUB_ACTION_PATH/lookup.sh"
+
+    - name: Decide
+      id: pick
+      shell: bash
+      env:
+        STEP: ${{ inputs.step }}
+        REPO: ${{ inputs.repo }}
+        BRANCH: ${{ inputs.branch }}
+        LOOKUP: ${{ steps.lookup3.outputs.pr || steps.lookup2.outputs.pr || steps.lookup1.outputs.pr }}
+        WORKFLOW: ${{ inputs.workflow }}
+        MISSING_REASON: ${{ inputs.missing-reason }}
+        MISSING_URL: ${{ inputs.missing-url }}
+        RUN_URL: ${{ steps.run2.outputs.url || steps.run1.outputs.url }}
+      run: bash "$GITHUB_ACTION_PATH/pick.sh"
+
+    - name: Gate and merge the PR
+      id: gate
+      if: steps.pick.outputs.state == 'open'
+      uses: ./.github/actions/chain-gate-and-merge
+      with:
+        step: ${{ inputs.step }}
+        repo: ${{ inputs.repo }}
+        pr: ${{ steps.pick.outputs.number }}
+        base: ${{ inputs.base }}
+        head: ${{ inputs.branch }}
+        required-checks: ${{ inputs.required-checks }}
+        title: ${{ inputs.title }}
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}

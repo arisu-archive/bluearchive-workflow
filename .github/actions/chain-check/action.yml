@@ -1,0 +1,78 @@
+name: Chain check
+description: >-
+  Release-chain postcondition: read one file of an arisu-archive repository at a
+  ref and compare it with the expected texts.
+
+inputs:
+  step:
+    description: Chain step, for messages
+    required: true
+  repo:
+    description: Repository name under arisu-archive
+    required: true
+  ref:
+    description: latest-release, master, a release tag vX.Y.Z or a 40-hex commit SHA
+    required: true
+  path:
+    description: File path in the repository
+    required: true
+  mode:
+    description: >-
+      equal (the file minus one trailing newline equals the one expected text) or
+      line (every expected text is a line of the file after trimming leading
+      whitespace and a trailing " // indirect")
+    required: true
+  expected:
+    description: Expected texts as a JSON array
+    required: true
+  require:
+    description: true fails the step when the postcondition does not hold
+    required: false
+    default: 'false'
+  fail-reason:
+    description: Reason printed when require is true and the postcondition does not hold
+    required: false
+    default: postcondition failed
+  client-id:
+    description: Client ID of the release-chain GitHub App
+    required: true
+  private-key:
+    description: Private key of the release-chain GitHub App
+    required: true
+
+outputs:
+  satisfied:
+    description: true or false
+    value: ${{ steps.check.outputs.satisfied }}
+  ref:
+    description: The resolved release tag or commit SHA ('' when the repository has no release)
+    value: ${{ steps.check.outputs.ref }}
+  url:
+    description: Link to the file at the resolved ref
+    value: ${{ steps.check.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Mint token
+      id: token
+      uses: ./.github/actions/chain-token
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        repo: ${{ inputs.repo }}
+
+    - name: Check postcondition
+      id: check
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        STEP: ${{ inputs.step }}
+        REPO: ${{ inputs.repo }}
+        REF: ${{ inputs.ref }}
+        CHECK_PATH: ${{ inputs.path }}
+        MODE: ${{ inputs.mode }}
+        EXPECTED: ${{ inputs.expected }}
+        REQUIRE: ${{ inputs.require }}
+        FAIL_REASON: ${{ inputs.fail-reason }}
+      run: bash "$GITHUB_ACTION_PATH/check.sh"

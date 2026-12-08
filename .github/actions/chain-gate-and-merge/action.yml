@@ -1,0 +1,79 @@
+name: Chain gate and merge
+description: >-
+  Release-chain "gate-and-merge" (design D3/D4): wait until the PR's current
+  head passes its checks, then squash-merge it pinned to that head with
+  --match-head-commit. Outputs the merge commit.
+
+inputs:
+  step:
+    description: Chain step, for messages
+    required: true
+  repo:
+    description: Repository name under arisu-archive
+    required: true
+  pr:
+    description: PR number
+    required: true
+  base:
+    description: The PR's expected base branch
+    required: true
+  head:
+    description: The PR's exact head branch ('' when head-prefix is given)
+    required: false
+    default: ''
+  head-prefix:
+    description: Prefix of a release PR's head branch ('' when head is given)
+    required: false
+    default: ''
+  contains-sha:
+    description: Commit the PR head must contain (release PRs)
+    required: false
+    default: ''
+  required-checks:
+    description: Required check names as a JSON array ([] for none)
+    required: true
+  title:
+    description: Squash subject before " (#<n>)" ('' uses the PR's own title)
+    required: false
+    default: ''
+  client-id:
+    description: Client ID of the release-chain GitHub App
+    required: true
+  private-key:
+    description: Private key of the release-chain GitHub App
+    required: true
+
+outputs:
+  sha:
+    description: Merge commit SHA
+    value: ${{ steps.gate.outputs.sha }}
+  url:
+    description: PR URL
+    value: ${{ steps.gate.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+    - name: Mint token
+      id: token
+      uses: ./.github/actions/chain-token
+      with:
+        client-id: ${{ inputs.client-id }}
+        private-key: ${{ inputs.private-key }}
+        repo: ${{ inputs.repo }}
+
+    - name: Gate and merge
+      id: gate
+      shell: bash
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        STEP: ${{ inputs.step }}
+        REPO: ${{ inputs.repo }}
+        PR: ${{ inputs.pr }}
+        BASE: ${{ inputs.base }}
+        HEAD_REF: ${{ inputs.head }}
+        HEAD_PREFIX: ${{ inputs.head-prefix }}
+        CONTAINS_SHA: ${{ inputs.contains-sha }}
+        REQUIRED_CHECKS: ${{ inputs.required-checks }}
+        TITLE: ${{ inputs.title }}
+      run: bash "$GITHUB_ACTION_PATH/gate.sh"

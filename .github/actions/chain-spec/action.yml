@@ -1,0 +1,111 @@
+name: Chain spec
+description: >-
+  The release chain's shared contract table for one step: repository, workflow
+  and inputs, PR branch, base, title, required checks, release workflow and
+  postcondition, built from validated upstream values. Makes no API call.
+
+inputs:
+  step:
+    description: >-
+      flatbuffers, protos, go-client, encoder, assets-dumper, key-tool,
+      data-run or data-result
+    required: true
+  codename:
+    description: arona (Global) or plana (JP)
+    required: true
+  region:
+    description: global or japan (key-tool, data-run, data-result)
+    required: false
+    default: ''
+  game-version:
+    description: Game version V
+    required: false
+    default: ''
+  flatbuffers-version:
+    description: flatbuffers release tag T
+    required: false
+    default: ''
+  protos-version:
+    description: protos release tag P
+    required: false
+    default: ''
+  key-tool-version:
+    description: go client release tag K
+    required: false
+    default: ''
+  assets-dumper-commit:
+    description: assets-dumper commit SHA S
+    required: false
+    default: ''
+  result-dir:
+    description: Directory holding the downloaded release-chain-result artifact (data-result)
+    required: false
+    default: ''
+
+outputs:
+  repo:
+    description: Repository name under arisu-archive
+    value: ${{ steps.spec.outputs.repo }}
+  workflow:
+    description: Workflow file to dispatch
+    value: ${{ steps.spec.outputs.workflow }}
+  inputs:
+    description: Dispatch inputs as a JSON object
+    value: ${{ steps.spec.outputs.inputs }}
+  branch:
+    description: "PR head branch (data-result: the data PR)"
+    value: ${{ steps.spec.outputs.branch }}
+  base:
+    description: "PR base branch (data-result: the data PR)"
+    value: ${{ steps.spec.outputs.base }}
+  title:
+    description: PR title, the squash subject
+    value: ${{ steps.spec.outputs.title }}
+  required-checks:
+    description: "Required check names as a JSON array (data-result: the data PR)"
+    value: ${{ steps.spec.outputs.required-checks }}
+  release-workflow:
+    description: The repository's release-please workflow file ('' when it does not release)
+    value: ${{ steps.spec.outputs.release-workflow }}
+  check-path:
+    description: Postcondition file
+    value: ${{ steps.spec.outputs.check-path }}
+  check-mode:
+    description: Postcondition mode, equal or line
+    value: ${{ steps.spec.outputs.check-mode }}
+  check-expected:
+    description: Postcondition texts as a JSON array
+    value: ${{ steps.spec.outputs.check-expected }}
+  resource-version:
+    description: Resource version R from the data run (data-result)
+    value: ${{ steps.spec.outputs.resource-version }}
+  skip:
+    description: true or false from the data run (data-result)
+    value: ${{ steps.spec.outputs.skip }}
+  version-branch:
+    description: Version PR head branch (data-result)
+    value: ${{ steps.spec.outputs.version-branch }}
+  version-base:
+    description: Version PR base branch (data-result)
+    value: ${{ steps.spec.outputs.version-base }}
+  version-required-checks:
+    description: Version PR required check names as a JSON array (data-result)
+    value: ${{ steps.spec.outputs.version-required-checks }}
+
+runs:
+  using: composite
+  steps:
+    - name: Build step contract
+      id: spec
+      shell: bash
+      env:
+        STEP: ${{ inputs.step }}
+        CODENAME: ${{ inputs.codename }}
+        REGION: ${{ inputs.region }}
+        GAME_VERSION: ${{ inputs.game-version }}
+        FLATBUFFERS_VERSION: ${{ inputs.flatbuffers-version }}
+        PROTOS_VERSION: ${{ inputs.protos-version }}
+        KEY_TOOL_VERSION: ${{ inputs.key-tool-version }}
+        ASSETS_DUMPER_COMMIT: ${{ inputs.assets-dumper-commit }}
+        RESULT_DIR: ${{ inputs.result-dir }}
+      run: bash "$GITHUB_ACTION_PATH/spec.sh"
