@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+      - name: Check script syntax
+        run: bash -n scripts/extract_version.sh scripts/upload.sh
+      - name: Run extract_version tests
+        run: bash tests/test_extract_version.sh
+      - name: Run upload tests
+        run: bash tests/test_upload.sh
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '^1.24'
+      - name: Lint workflows
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
