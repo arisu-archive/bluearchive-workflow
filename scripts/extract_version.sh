@@ -13,7 +13,12 @@ if [ ! -f output.json ]; then
     exit 0
 fi
 
-latest_version=$(jq -jr '.[0].version // ""' output.json)
+jq_rc=0
+latest_version=$(jq -jr 'if type == "array" and (.[0] | type) == "object" then (.[0].version // "") else "" end' output.json) || jq_rc=$?
+if [ "$jq_rc" -ne 0 ]; then
+    echo "::error title=Missing APK Version::Crawler returned no version (failed to parse output.json, jq exit ${jq_rc})"
+    exit 1
+fi
 if [ -z "$latest_version" ]; then
     echo "::error title=Missing APK Version::Crawler returned no version"
     exit 1

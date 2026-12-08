@@ -397,7 +397,26 @@ case_crawler_empty_array_fails() {
 
 case_crawler_empty_version_fails() {
     local payload force
-    for payload in '[{}]' '[{"version":null}]' '[{"version":""}]'; do
+    for payload in '[{}]' '[{"version":null}]' '[{"version":""}]' 'null'; do
+        for force in "false" "true"; do
+            TEST_CURL_STATUS=200 \
+            TEST_CURL_BODY="1.96.474931" \
+            TEST_CURL_EXIT="" \
+            run_extract "$payload" "com.nexon.bluearchive" "$force"
+
+            assert_rc_eq 1 || return 1
+            assert_gh_no_key "skip" || return 1
+            assert_gh_no_key "version" || return 1
+            assert_error_count 1 || return 1
+            assert_output_contains "no version" || return 1
+            assert_curl_not_called || return 1
+        done
+    done
+}
+
+case_crawler_non_array_or_malformed_json_fails() {
+    local payload force
+    for payload in '{}' '""' '["1.96.484093"]' '{broken'; do
         for force in "false" "true"; do
             TEST_CURL_STATUS=200 \
             TEST_CURL_BODY="1.96.474931" \
@@ -529,6 +548,7 @@ run_case "http_500_fails" case_http_500_fails
 run_case "curl_network_error_fails" case_curl_network_error_fails
 run_case "crawler_empty_array_fails" case_crawler_empty_array_fails
 run_case "crawler_empty_version_fails" case_crawler_empty_version_fails
+run_case "crawler_non_array_or_malformed_json_fails" case_crawler_non_array_or_malformed_json_fails
 run_case "missing_output_json_skips" case_missing_output_json_skips
 run_case "crawler_invalid_version_fails" case_crawler_invalid_version_fails
 run_case "force_update_skips_version_check" case_force_update_skips_version_check
