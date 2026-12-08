@@ -12,7 +12,9 @@ reassembled directly from its metadata-backed fragments.
 Nothing depends on symbol names, an IDA database, or a prior Il2CppInspector run,
 so it works on a freshly shipped binary.
 
-AMD64 PE images and AArch64 ELF images are supported.
+Supported inputs:
+- AArch64 ELF (Android libil2cpp.so): PEM public key, metadata v31 or v39.
+- AMD64 PE (Windows GameAssembly.dll): byte-array blobs, metadata v31 only.
 """
 
 import argparse
@@ -34,12 +36,15 @@ from capstone.x86 import (
 from Crypto.PublicKey import RSA
 
 METADATA_MAGIC = 0xFAB11BAF
-METADATA_VERSION = 31
+# Bytes per Il2CppGlobalMetadataHeader section entry: v31 stores (offset, size),
+# v39 stores (offset, size, count). The section order is the same in both.
+SECTION_ENTRY_SIZES = {31: 8, 39: 12}
 
 # Kind stored in bits 31..29 of an unresolved metadata-usage token. The runtime
 # resolver switches on this value; kind 4 selects the field-reference table.
 FIELD_USAGE_KIND = 4
 
+# v31 record sizes. v39 records use per-file index widths, so these do not apply.
 TYPE_DEFINITION_SIZE = 88
 FIELD_DEFINITION_SIZE = 12
 FIELD_DEFAULT_VALUE_SIZE = 12
@@ -56,7 +61,7 @@ RDX_ALIASES = frozenset(
     (X86_REG_RDX, X86_REG_EDX, X86_REG_DX, X86_REG_DL, X86_REG_DH)
 )
 
-# Ordered offset/size pairs of Il2CppGlobalMetadataHeader, after sanity+version.
+# Ordered section entries of Il2CppGlobalMetadataHeader, after sanity+version.
 METADATA_SECTIONS = (
     "stringLiteral",
     "stringLiteralData",
@@ -199,22 +204,26 @@ class Metadata:
         magic, self.version = struct.unpack_from("<Ii", self.data, 0)
         if magic != METADATA_MAGIC:
             raise ExtractionError(f"{path}: bad metadata magic {magic:#x}")
-        if self.version != METADATA_VERSION:
+        entry_size = SECTION_ENTRY_SIZES.get(self.version)
+        if entry_size is None:
             raise ExtractionError(
                 f"{path}: metadata version {self.version} unsupported "
-                f"(expected {METADATA_VERSION})"
+                f"(expected one of {sorted(SECTION_ENTRY_SIZES)})"
             )
 
         self.sections = {}
         for i, name in enumerate(METADATA_SECTIONS):
-            offset, size = struct.unpack_from("<II", self.data, 8 + i * 8)
+            offset, size = struct.unpack_from("<II", self.data, 8 + i * entry_size)
             if offset + size > len(self.data):
                 raise ExtractionError(f"{path}: section {name} runs past end of file")
             self.sections[name] = (offset, size)
 
-        self.type_definition_count = self._count(
-            "typeDefinitions", TYPE_DEFINITION_SIZE
-        )
+        # Only the PE path reads records, and their sizes are known for v31 only.
+        self.type_definition_count = None
+        if self.version == 31:
+            self.type_definition_count = self._count(
+                "typeDefinitions", TYPE_DEFINITION_SIZE
+            )
 
     def _count(self, name, entry_size):
         _offset, size = self.sections[name]
@@ -759,6 +768,11 @@ def main(argv):
         else:
             sys.stdout.buffer.write(blob)
         return 0
+
+    if metadata.version != 31:
+        raise ExtractionError(
+            f"PE extraction supports metadata v31 only, got v{metadata.version}"
+        )
 
     pe = PE64(args.binary)
     registration = find_metadata_registration(pe, metadata.type_definition_count)
