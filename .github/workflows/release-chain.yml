@@ -16,23 +16,44 @@ concurrency: { group: "release-chain-${{ inputs.package }}", cancel-in-progress:
 env:
   CHAIN_LIB: |
     raw_file() {
-      local ref=$1 path=$2
-      gh api "repos/$GH_REPO/contents/$path?ref=$ref" -H "Accept: application/vnd.github.raw"
+      local ref=$1 path=$2 allow_404=${3:-0} err_file err rc=0
+      RAW_FOUND=0
+      RAW_CONTENT=""
+      err_file=$(mktemp)
+      RAW_CONTENT=$(gh api "repos/$GH_REPO/contents/$path?ref=$ref" -H "Accept: application/vnd.github.raw" 2>"$err_file") || rc=$?
+      err=$(<"$err_file")
+      rm -f "$err_file"
+      if (( rc == 0 )); then
+        RAW_FOUND=1
+        return 0
+      fi
+      if (( allow_404 == 1 )) && [[ "$err" == *"HTTP 404"* ]]; then
+        RAW_CONTENT=""
+        return 0
+      fi
+      echo "::error::Failed to read $path@$ref: $err" >&2
+      exit 1
     }
-    gomod_has() {
-      local ref=$1 path=$2 mod=$3 ver=$4 content
-      content=$(raw_file "$ref" "$path") || return 1
-      awk -v m="$mod" -v v="$ver" '
+    gomod_check() {
+      local ref=$1 path=$2 mod=$3 ver=$4
+      GOMOD_OK=0
+      raw_file "$ref" "$path" 1
+      if (( RAW_FOUND == 0 )); then return 0; fi
+      if awk -v m="$mod" -v v="$ver" '
         { gsub(/\r/, ""); gsub(/\/\/.*/, ""); sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
         ($1 == "require" && $2 == m && $3 == v && NF == 3) || ($1 == m && $2 == v && NF == 2) { ok = 1 }
         END { exit(ok ? 0 : 1) }
-      ' <<< "$content"
+      ' <<< "$RAW_CONTENT"; then
+        GOMOD_OK=1
+      fi
     }
     watch_run() {
-      local rid=$1 i err=""
+      local rid=$1 i err="" rc=0
       : "${rid:?watch_run called without run id}"
       for i in {1..10}; do
-        if err=$(gh api "repos/$GH_REPO/actions/runs/$rid" 2>&1 >/dev/null); then
+        rc=0
+        err=$(gh api "repos/$GH_REPO/actions/runs/$rid" 2>&1 >/dev/null) || rc=$?
+        if (( rc == 0 )); then
           gh run watch "$rid" --exit-status
           return $?
         fi
@@ -47,7 +68,7 @@ env:
     }
     dispatch() {
       local wf=$1 rid; shift
-      rid=$(gh api "repos/$GH_REPO/actions/workflows/$wf/dispatches" -f ref=master -F return_run_details=true "$@" --jq '.workflow_run_id // empty')
+      rid=$(gh api "repos/$GH_REPO/actions/workflows/$wf/dispatches" -f ref=master -F return_run_details=true "$@" --jq '.workflow_run_id // empty') || exit 1
       : "${rid:?dispatch $wf returned no workflow_run_id}"
       watch_run "$rid"
       RUN_ID=$rid
@@ -55,7 +76,7 @@ env:
     wait_wf() {
       local wf=$1 sha=$2 rid="" i
       for i in {1..12}; do
-        rid=$(gh run list --workflow "$wf" --commit "$sha" --event push --json databaseId --jq '.[0].databaseId // empty')
+        rid=$(gh run list --workflow "$wf" --commit "$sha" --event push --json databaseId --jq '.[0].databaseId // empty') || exit 1
         if [[ -n "$rid" ]]; then break; fi
         if (( i < 12 )); then sleep 5; fi
       done
@@ -67,7 +88,7 @@ env:
       : "${required_csv:?wait_checks requires check names or none}"
       if [[ "$required_csv" == "none" ]]; then return 0; fi
       for i in {1..240}; do
-        runs=$(gh api --paginate "repos/$GH_REPO/commits/$sha/check-runs?per_page=100" | jq -s '[.[].check_runs[]]')
+        runs=$(gh api --paginate "repos/$GH_REPO/commits/$sha/check-runs?per_page=100" | jq -s '[.[].check_runs[]]') || exit 1
         res=$(jq -r --arg req "$required_csv" '
           ($req | split(",")) as $names
           | [ $names[] as $n |
@@ -83,7 +104,7 @@ env:
             elif all(.state == "ok") then "OK"
             else "WAIT\t" + (map(select(.state != "ok") | "\(.name)=\(.status // .state)") | join(","))
             end
-        ' <<< "$runs")
+        ' <<< "$runs") || exit 1
         IFS=$'\t' read -r state c1 c2 <<< "$res"
         if [[ "$state" == "OK" ]]; then
           return 0
@@ -103,32 +124,27 @@ env:
       local pr=$1 sha=$2 required_csv=$3 resp merged
       MERGE_SHA=""
       wait_checks "$sha" "$required_csv"
-      resp=$(gh api -X PUT "repos/$GH_REPO/pulls/$pr/merge" -f sha="$sha" -f merge_method=squash)
-      merged=$(jq -r '.merged // false' <<< "$resp")
-      MERGE_SHA=$(jq -r '.sha // empty' <<< "$resp")
+      resp=$(gh api -X PUT "repos/$GH_REPO/pulls/$pr/merge" -f sha="$sha" -f merge_method=squash) || exit 1
+      merged=$(jq -r '.merged // false' <<< "$resp") || exit 1
+      MERGE_SHA=$(jq -r '.sha // empty' <<< "$resp") || exit 1
       if [[ "$merged" != "true" || ! "$MERGE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
         echo "::error::Failed to merge PR #$pr: merged=$merged sha=$MERGE_SHA" >&2
         exit 1
       fi
     }
     find_pr() {
-      local branch=$1 base=$2 i info="" merged_cnt berr=""
+      local branch=$1 base=$2 i raw berr="" rc=0
+      PR_INFO=""
       for i in {1..3}; do
-        info=$(gh pr list --state open --base "$base" --head "$branch" --json number,headRefOid,headRefName,baseRefName,isCrossRepository \
-          | jq -r --arg h "$branch" --arg b "$base" 'map(select((.isCrossRepository | not) and .headRefName == $h and .baseRefName == $b))[0] // empty | "\(.number) \(.headRefOid)"')
-        if [[ -n "$info" ]]; then
-          printf '%s\n' "$info"
-          return 0
-        fi
+        raw=$(gh pr list --state open --base "$base" --head "$branch" --json number,headRefOid,headRefName,baseRefName,isCrossRepository) || exit 1
+        PR_INFO=$(jq -r --arg h "$branch" --arg b "$base" 'map(select((.isCrossRepository | not) and .headRefName == $h and .baseRefName == $b))[0] // empty | "\(.number) \(.headRefOid)"' <<< "$raw") || exit 1
+        if [[ -n "$PR_INFO" ]]; then return 0; fi
         if (( i < 3 )); then sleep 3; fi
       done
-      if berr=$(gh api "repos/$GH_REPO/branches/$branch" 2>&1 >/dev/null); then
-        merged_cnt=$(gh pr list --state merged --base "$base" --head "$branch" --limit 1 --json number,headRefName,baseRefName,isCrossRepository \
-          | jq --arg h "$branch" --arg b "$base" 'map(select((.isCrossRepository | not) and .headRefName == $h and .baseRefName == $b)) | length')
-        if [[ "$merged_cnt" -eq 0 ]]; then
-          echo "::error::Orphan branch $branch exists without an open PR" >&2
-          exit 1
-        fi
+      berr=$(gh api "repos/$GH_REPO/branches/$branch" 2>&1 >/dev/null) || rc=$?
+      if (( rc == 0 )); then
+        echo "::error::Orphan branch $branch exists without an open PR" >&2
+        exit 1
       elif [[ "$berr" != *"HTTP 404"* ]]; then
         echo "::error::Failed to check branch $branch: $berr" >&2
         exit 1
@@ -136,47 +152,63 @@ env:
     }
     find_release_pr() {
       local raw filtered count
-      raw=$(gh pr list --state open --base master --label 'autorelease: pending' --json number,headRefOid,headRefName,isCrossRepository,isDraft,labels)
-      filtered=$(jq 'map(select((.isCrossRepository | not) and (.isDraft | not) and (.headRefName | startswith("release-please--")) and ([.labels[].name] | index("autorelease: tagged") | not)))' <<< "$raw")
-      count=$(jq 'length' <<< "$filtered")
+      PR_INFO=""
+      raw=$(gh pr list --state open --base master --label 'autorelease: pending' --json number,headRefOid,headRefName,isCrossRepository,isDraft,labels) || exit 1
+      filtered=$(jq 'map(select((.isCrossRepository | not) and (.isDraft | not) and (.headRefName | startswith("release-please--")) and ([.labels[].name] | index("autorelease: tagged") | not)))' <<< "$raw") || exit 1
+      count=$(jq 'length' <<< "$filtered") || exit 1
       if (( count > 1 )); then
         echo "::error::Multiple pending release-please PRs found" >&2
         exit 1
       elif (( count == 1 )); then
-        jq -r '.[0] | "\(.number) \(.headRefOid)"' <<< "$filtered"
+        PR_INFO=$(jq -r '.[0] | "\(.number) \(.headRefOid)"' <<< "$filtered") || exit 1
       fi
     }
     latest_release_tag() {
-      local resp
-      if resp=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name // empty' 2>&1); then
-        if [[ "$resp" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-          printf '%s\n' "$resp"
+      local err_file err rc=0 resp=""
+      LATEST_TAG=""
+      err_file=$(mktemp)
+      resp=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name // empty' 2>"$err_file") || rc=$?
+      err=$(<"$err_file")
+      rm -f "$err_file"
+      if (( rc != 0 )); then
+        if [[ "$err" == *"HTTP 404"* ]]; then
+          return 0
         fi
-      elif [[ "$resp" != *"HTTP 404"* ]]; then
-        echo "::error::Failed to fetch latest release: $resp" >&2
+        echo "::error::Failed to fetch latest release: $err" >&2
         exit 1
+      fi
+      if [[ "$resp" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        LATEST_TAG=$resp
       fi
     }
     verify_release_for_merge() {
-      local merge_sha=$1 ver tag i ref_json obj_type obj_sha err=""
-      ver=$(raw_file "$merge_sha" .release-please-manifest.json | jq -r '.["."] // empty')
+      local merge_sha=$1 ver tag i ref_json obj_type obj_sha err="" rc=0
+      raw_file "$merge_sha" .release-please-manifest.json
+      ver=$(jq -r '.["."] // empty' <<< "$RAW_CONTENT") || exit 1
       if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo "::error::Invalid manifest version at $merge_sha: $ver" >&2
         exit 1
       fi
       tag="v$ver"
       for i in {1..12}; do
-        if err=$(gh api "repos/$GH_REPO/releases/tags/$tag" 2>&1 >/dev/null); then
-          if ref_json=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" 2>/dev/null); then
-            obj_type=$(jq -r 'if type == "object" then .object.type // empty else empty end' <<< "$ref_json")
-            obj_sha=$(jq -r 'if type == "object" then .object.sha // empty else empty end' <<< "$ref_json")
+        rc=0
+        err=$(gh api "repos/$GH_REPO/releases/tags/$tag" 2>&1 >/dev/null) || rc=$?
+        if (( rc == 0 )); then
+          rc=0
+          ref_json=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" 2>&1) || rc=$?
+          if (( rc == 0 )); then
+            obj_type=$(jq -r 'if type == "object" then .object.type // empty else empty end' <<< "$ref_json") || exit 1
+            obj_sha=$(jq -r 'if type == "object" then .object.sha // empty else empty end' <<< "$ref_json") || exit 1
             if [[ "$obj_type" == "tag" && -n "$obj_sha" ]]; then
-              obj_sha=$(gh api "repos/$GH_REPO/git/tags/$obj_sha" --jq '.object.sha // empty' 2>/dev/null || true)
+              obj_sha=$(gh api "repos/$GH_REPO/git/tags/$obj_sha" --jq '.object.sha // empty') || exit 1
             fi
             if [[ "$obj_sha" == "$merge_sha" ]]; then
               TAG=$tag
               return 0
             fi
+          elif [[ "$ref_json" != *"HTTP 404"* ]]; then
+            echo "::error::Failed to fetch tag ref $tag: $ref_json" >&2
+            exit 1
           fi
         elif [[ "$err" != *"HTTP 404"* ]]; then
           echo "::error::Failed to fetch release $tag: $err" >&2
@@ -190,27 +222,33 @@ env:
     bump_and_release() {
       local check_fn=$1 wf=$2 branch=$3 rp_wf=$4 req_checks=$5
       shift 5
-      local latest_tag info pr sha msha rid i
+      local pr sha msha rid i
       TAG=""
 
-      latest_tag=$(latest_release_tag)
-      if [[ -n "$latest_tag" ]] && "$check_fn" "$latest_tag"; then
-        echo "Latest release $latest_tag already satisfies target; reusing."
-        TAG=$latest_tag
-        return 0
+      latest_release_tag
+      if [[ -n "$LATEST_TAG" ]]; then
+        "$check_fn" "$LATEST_TAG"
+        if (( CHECK_OK == 1 )); then
+          echo "Latest release $LATEST_TAG already satisfies target; reusing."
+          TAG=$LATEST_TAG
+          return 0
+        fi
       fi
 
-      if ! "$check_fn" master; then
+      "$check_fn" master
+      if (( CHECK_OK == 0 )); then
         dispatch "$wf" "$@"
-        info=$(find_pr "$branch" master)
-        if [[ -n "$info" ]]; then
-          read -r pr sha <<< "$info"
+        find_pr "$branch" master
+        if [[ -n "$PR_INFO" ]]; then
+          read -r pr sha <<< "$PR_INFO"
           merge_pr_rest "$pr" "$sha" "$req_checks"
           wait_wf "$rp_wf" "$MERGE_SHA"
-        elif ! "$check_fn" master; then
-          echo "::error::PR $branch -> master not found and master does not match target" >&2
-          exit 1
         else
+          "$check_fn" master
+          if (( CHECK_OK == 0 )); then
+            echo "::error::PR $branch -> master not found and master does not match target" >&2
+            exit 1
+          fi
           msha=$(gh api "repos/$GH_REPO/commits/master" --jq .sha)
           rid=$(gh run list --workflow "$rp_wf" --commit "$msha" --event push --json databaseId --jq '.[0].databaseId // empty')
           if [[ -n "$rid" ]]; then watch_run "$rid"; fi
@@ -221,30 +259,34 @@ env:
         if [[ -n "$rid" ]]; then watch_run "$rid"; fi
       fi
 
-      info=""
+      PR_INFO=""
       for i in {1..3}; do
-        info=$(find_release_pr)
-        if [[ -n "$info" ]]; then break; fi
+        find_release_pr
+        if [[ -n "$PR_INFO" ]]; then break; fi
         if (( i < 3 )); then sleep 3; fi
       done
 
-      if [[ -n "$info" ]]; then
-        read -r pr sha <<< "$info"
+      if [[ -n "$PR_INFO" ]]; then
+        read -r pr sha <<< "$PR_INFO"
         merge_pr_rest "$pr" "$sha" "$req_checks"
         wait_wf "$rp_wf" "$MERGE_SHA"
         verify_release_for_merge "$MERGE_SHA"
-        if ! "$check_fn" "$TAG"; then
+        "$check_fn" "$TAG"
+        if (( CHECK_OK == 0 )); then
           echo "::error::Released tag $TAG does not satisfy target check" >&2
           exit 1
         fi
       else
-        latest_tag=$(latest_release_tag)
-        if [[ -n "$latest_tag" ]] && "$check_fn" "$latest_tag"; then
-          TAG=$latest_tag
-        else
-          echo "::error::No release PR found and latest release does not match target" >&2
-          exit 1
+        latest_release_tag
+        if [[ -n "$LATEST_TAG" ]]; then
+          "$check_fn" "$LATEST_TAG"
+          if (( CHECK_OK == 1 )); then
+            TAG=$LATEST_TAG
+            return 0
+          fi
         fi
+        echo "::error::No release PR found and latest release does not match target" >&2
+        exit 1
       fi
     }
 
@@ -301,8 +343,11 @@ jobs:
           source <(printf '%s\n' "$CHAIN_LIB")
           check_fb() {
             local v
-            v=$(raw_file "$1" version.txt | tr -d '\r\n') || return 1
-            [[ "$v" == "$VER" ]]
+            CHECK_OK=0
+            raw_file "$1" version.txt 1
+            if (( RAW_FOUND == 0 )); then return 0; fi
+            v=$(tr -d '\r\n' <<< "$RAW_CONTENT")
+            if [[ "$v" == "$VER" ]]; then CHECK_OK=1; fi
           }
           bump_and_release check_fb generate-schema.yml "$BRANCH" release.yml "verify,test (3.10),test (3.14)" -f "inputs[version]=$VER"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -339,8 +384,13 @@ jobs:
           source <(printf '%s\n' "$CHAIN_LIB")
           check_protos() {
             local v
-            v=$(raw_file "$1" version.txt | tr -d '\r\n') || return 1
-            [[ "$v" == "$VER" ]] && gomod_has "$1" go.mod "github.com/arisu-archive/${CLIENT}-flatbuffers" "$FB_TAG"
+            CHECK_OK=0
+            raw_file "$1" version.txt 1
+            if (( RAW_FOUND == 0 )); then return 0; fi
+            v=$(tr -d '\r\n' <<< "$RAW_CONTENT")
+            if [[ "$v" != "$VER" ]]; then return 0; fi
+            gomod_check "$1" go.mod "github.com/arisu-archive/${CLIENT}-flatbuffers" "$FB_TAG"
+            CHECK_OK=$GOMOD_OK
           }
           bump_and_release check_protos generate.yml "$BRANCH" release-please.yml "verify" \
             -f "inputs[version]=$VER" -f "inputs[flatbuffers_version]=$FB_TAG"
@@ -377,11 +427,16 @@ jobs:
           # shellcheck disable=SC1090
           source <(printf '%s\n' "$CHAIN_LIB")
           check_encoder() {
-            local tbl
-            tbl=$(raw_file "$1" "pkg/encoder/${CLIENT}/table_gen.go") || return 1
-            awk -v v="$VER" '{ sub(/\r$/, "") } $1 == "//" && $2 == "tablegen-version:" && $3 == v { ok = 1 } END { exit(ok ? 0 : 1) }' <<< "$tbl" \
-              && gomod_has "$1" go.mod "github.com/arisu-archive/${CLIENT}-protos" "$PROTOS_TAG" \
-              && gomod_has "$1" tools/go.mod "github.com/arisu-archive/${CLIENT}-protos" "$PROTOS_TAG"
+            CHECK_OK=0
+            raw_file "$1" "pkg/encoder/${CLIENT}/table_gen.go" 1
+            if (( RAW_FOUND == 0 )); then return 0; fi
+            if ! awk -v v="$VER" '{ sub(/\r$/, "") } $1 == "//" && $2 == "tablegen-version:" && $3 == v { ok = 1 } END { exit(ok ? 0 : 1) }' <<< "$RAW_CONTENT"; then
+              return 0
+            fi
+            gomod_check "$1" go.mod "github.com/arisu-archive/${CLIENT}-protos" "$PROTOS_TAG"
+            if (( GOMOD_OK == 0 )); then return 0; fi
+            gomod_check "$1" tools/go.mod "github.com/arisu-archive/${CLIENT}-protos" "$PROTOS_TAG"
+            CHECK_OK=$GOMOD_OK
           }
           bump_and_release check_encoder bump.yml "feat/update-$CLIENT-table-$VER" release-please.yml "Runtime library,Generator tools" \
             -f "inputs[go_package]=$CLIENT" -f "inputs[version]=$VER" -f "inputs[protos_version]=$PROTOS_TAG"
@@ -418,9 +473,13 @@ jobs:
           # shellcheck disable=SC1090
           source <(printf '%s\n' "$CHAIN_LIB")
           check_go_client() {
-            gomod_has "$1" go.mod "github.com/arisu-archive/${CLIENT}-flatbuffers" "$FB_TAG" \
-              && gomod_has "$1" go.mod "github.com/arisu-archive/${CLIENT}-protos" "$PROTOS_TAG" \
-              && gomod_has "$1" go.mod "github.com/arisu-archive/protocol-encoder-go/v2" "$ENC_TAG"
+            CHECK_OK=0
+            gomod_check "$1" go.mod "github.com/arisu-archive/${CLIENT}-flatbuffers" "$FB_TAG"
+            if (( GOMOD_OK == 0 )); then return 0; fi
+            gomod_check "$1" go.mod "github.com/arisu-archive/${CLIENT}-protos" "$PROTOS_TAG"
+            if (( GOMOD_OK == 0 )); then return 0; fi
+            gomod_check "$1" go.mod "github.com/arisu-archive/protocol-encoder-go/v2" "$ENC_TAG"
+            CHECK_OK=$GOMOD_OK
           }
           bump_and_release check_go_client bump-deps.yml "chore/bump-deps-$FB_TAG-$PROTOS_TAG-$ENC_TAG" release-please.yml "verify" \
             -f "inputs[flatbuffers_version]=$FB_TAG" -f "inputs[protos_version]=$PROTOS_TAG" -f "inputs[encoder_version]=$ENC_TAG"
@@ -456,14 +515,16 @@ jobs:
           # shellcheck disable=SC1090
           source <(printf '%s\n' "$CHAIN_LIB")
           check_ad() {
-            gomod_has "$1" go.mod "github.com/arisu-archive/${CLIENT}-flatbuffers" "$FB_TAG"
+            gomod_check "$1" go.mod "github.com/arisu-archive/${CLIENT}-flatbuffers" "$FB_TAG"
+            CHECK_OK=$GOMOD_OK
           }
           sha=""
-          if ! check_ad master; then
+          check_ad master
+          if (( CHECK_OK == 0 )); then
             dispatch bump.yml -f "inputs[region]=$CLIENT" -f "inputs[flatbuffers_version]=$FB_TAG"
-            info=$(find_pr "chore/bump-$CLIENT-flatbuffers-$FB_TAG" master)
-            if [[ -n "$info" ]]; then
-              read -r pr head_sha <<< "$info"
+            find_pr "chore/bump-$CLIENT-flatbuffers-$FB_TAG" master
+            if [[ -n "$PR_INFO" ]]; then
+              read -r pr head_sha <<< "$PR_INFO"
               merge_pr_rest "$pr" "$head_sha" "Run Tests,Code Quality"
               sha=$MERGE_SHA
             fi
@@ -475,7 +536,8 @@ jobs:
             echo "::error::Invalid sha: $sha" >&2
             exit 1
           fi
-          if ! check_ad "$sha"; then
+          check_ad "$sha"
+          if (( CHECK_OK == 0 )); then
             echo "::error::assets-dumper go.mod at $sha does not contain ${CLIENT}-flatbuffers $FB_TAG" >&2
             exit 1
           fi
@@ -510,15 +572,17 @@ jobs:
           set -euo pipefail
           # shellcheck disable=SC1090
           source <(printf '%s\n' "$CHAIN_LIB")
-          cur_kt=$(raw_file master "key-tools/$CLIENT.txt" | tr -d '\r\n')
+          raw_file master "key-tools/$CLIENT.txt"
+          cur_kt=$(tr -d '\r\n' <<< "$RAW_CONTENT")
           if [[ "$cur_kt" != "$GO_TAG" ]]; then
             dispatch bump-key-tool.yml -f "inputs[key_tool]=$CLIENT" -f "inputs[version]=$GO_TAG"
-            info=$(find_pr "chore/bump-$CLIENT-key-tool-$GO_TAG" master)
-            if [[ -n "$info" ]]; then
-              read -r pr head_sha <<< "$info"
+            find_pr "chore/bump-$CLIENT-key-tool-$GO_TAG" master
+            if [[ -n "$PR_INFO" ]]; then
+              read -r pr head_sha <<< "$PR_INFO"
               merge_pr_rest "$pr" "$head_sha" none
             fi
-            cur_kt=$(raw_file master "key-tools/$CLIENT.txt" | tr -d '\r\n')
+            raw_file master "key-tools/$CLIENT.txt"
+            cur_kt=$(tr -d '\r\n' <<< "$RAW_CONTENT")
             if [[ "$cur_kt" != "$GO_TAG" ]]; then
               echo "::error::master:key-tools/$CLIENT.txt is '$cur_kt', expected '$GO_TAG'" >&2
               exit 1
@@ -534,9 +598,9 @@ jobs:
             exit 1
           fi
 
-          info=$(find_pr "chore/bump-$REGION-assets-$res_ver" "$REGION")
-          if [[ -n "$info" ]]; then
-            read -r pr head_sha <<< "$info"
+          find_pr "chore/bump-$REGION-assets-$res_ver" "$REGION"
+          if [[ -n "$PR_INFO" ]]; then
+            read -r pr head_sha <<< "$PR_INFO"
             merge_pr_rest "$pr" "$head_sha" none
           else
             rel_target=$(gh api "repos/$GH_REPO/releases/tags/${REGION}-${res_ver}" --jq '.target_commitish // empty')
@@ -553,13 +617,14 @@ jobs:
             fi
           fi
 
-          info=$(find_pr "chore/bump-$REGION-version-$res_ver" master)
-          if [[ -n "$info" ]]; then
-            read -r pr head_sha <<< "$info"
+          find_pr "chore/bump-$REGION-version-$res_ver" master
+          if [[ -n "$PR_INFO" ]]; then
+            read -r pr head_sha <<< "$PR_INFO"
             merge_pr_rest "$pr" "$head_sha" none
           fi
 
-          cur_ver=$(raw_file master "$REGION.txt" | tr -d '\r\n')
+          raw_file master "$REGION.txt"
+          cur_ver=$(tr -d '\r\n' <<< "$RAW_CONTENT")
           if [[ "$cur_ver" != "$res_ver" ]]; then
             echo "::error::master:$REGION.txt is '$cur_ver', expected '$res_ver'" >&2
             exit 1
