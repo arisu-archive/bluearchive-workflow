@@ -71,8 +71,8 @@ schedule:
 When `global.yml` or `japan.yml` uploads a new game version, it calls `.github/workflows/release-chain.yml` to propagate the release across `arisu-archive` repositories:
 
 1. `<client>-flatbuffers` (`arona` for Global, `plana` for Japan) generates schemas and publishes a release tag.
-2. `<client>-protos`, `protocol-encoder-go`, and `assets-dumper` run in parallel once FlatBuffers is released; `go-<client>` follows `<client>-protos`.
-3. `bluearchive-data` bumps the key tool, extracts region assets, and merges the assets PR followed by the version PR.
+2. `<client>-protos` generates protos against the new FlatBuffers release (`flatbuffers -> protos -> protocol-encoder-go -> go-<client>`), while `assets-dumper` updates in parallel after FlatBuffers.
+3. `bluearchive-data` bumps the key tool, extracts region assets with the updated `assets-dumper`, and merges the assets PR followed by the version PR.
 
 Each job waits for PR CI checks before squash-merging and fails fast on errors; resume after fixing an issue via GitHub Actions **Re-run failed jobs**.
 

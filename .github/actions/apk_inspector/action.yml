@@ -40,14 +40,30 @@ runs:
 
     - name: Get APK information
       shell: bash
-      run: ./scripts/get_info.sh ${{ inputs.package_name }} ${{ inputs.override_version }} ${{ inputs.apk_url }}
+      env:
+        PACKAGE_NAME: ${{ inputs.package_name }}
+        OVERRIDE_VERSION: ${{ inputs.override_version }}
+        APK_URL: ${{ inputs.apk_url }}
+      run: |
+        if [[ ( -n "$OVERRIDE_VERSION" && -z "$APK_URL" ) || ( -z "$OVERRIDE_VERSION" && -n "$APK_URL" ) ]]; then
+          echo "::error::override_version and apk_url must be provided together"
+          exit 1
+        fi
+        ./scripts/get_info.sh "$PACKAGE_NAME" "$OVERRIDE_VERSION" "$APK_URL"
 
     - name: Check the APK version
       id: get-version
       shell: bash
-      run: ./scripts/extract_version.sh ${{ inputs.package_name }} ${{ inputs.force_update }} ${{ inputs.blacklist_versions }}
+      env:
+        PACKAGE_NAME: ${{ inputs.package_name }}
+        FORCE_UPDATE: ${{ inputs.force_update }}
+        BLACKLIST_VERSIONS: ${{ inputs.blacklist_versions }}
+      run: ./scripts/extract_version.sh "$PACKAGE_NAME" "$FORCE_UPDATE" "$BLACKLIST_VERSIONS"
 
     - name: Download APK
       if: steps.get-version.outputs.skip == 'false'
       shell: bash
-      run: ./scripts/download.sh ${{ inputs.package_name }} ${{ inputs.apk_url }}
+      env:
+        PACKAGE_NAME: ${{ inputs.package_name }}
+        APK_URL: ${{ inputs.apk_url }}
+      run: ./scripts/download.sh "$PACKAGE_NAME" "$APK_URL"
