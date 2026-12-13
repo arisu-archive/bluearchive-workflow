@@ -1,0 +1,37 @@
+name: Release Chain Doctor
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  REPOS: arona-flatbuffers,arona-protos,assets-dumper,bluearchive-data,bluearchive-workflow,go-arona,go-plana,plana-flatbuffers,plana-protos,protocol-encoder-go
+
+jobs:
+  doctor:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mint GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+          owner: arisu-archive
+          repositories: ${{ env.REPOS }}
+          permission-actions: write
+          permission-checks: read
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: read
+
+      - name: Verify installation repositories
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          expected=$(tr ',' '\n' <<< "$REPOS" | sort)
+          actual=$(gh api installation/repositories --paginate --jq '.repositories[].name' | sort)
+          diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$actual")
