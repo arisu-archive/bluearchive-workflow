@@ -25,6 +25,11 @@ on:
         required: false
         description: "Override the detected version"
         default: ""
+      skip_chain:
+        type: boolean
+        required: false
+        default: false
+        description: "Skip triggering the release chain"
 
 env:
   PACKAGE_NAME: ${{ inputs.package_name || 'com.nexon.bluearchive' }}
@@ -97,3 +102,12 @@ jobs:
           aws s3 cp ./decompiled.zip s3://bluearchive/${{ env.PACKAGE_NAME }}/${{ steps.inspect-apk.outputs.version }}/decompiled.zip
           aws s3 cp ./key.pem s3://bluearchive/${{ env.PACKAGE_NAME }}/${{ steps.inspect-apk.outputs.version }}/key.pem
           aws s3 cp ./version.txt s3://bluearchive/${{ env.PACKAGE_NAME }}/version.txt
+
+  release-chain:
+    needs: inspect-apk
+    if: needs.inspect-apk.outputs.skip == 'false' && inputs.skip_chain != true
+    uses: ./.github/workflows/release-chain.yml
+    with:
+      package: ${{ inputs.package_name || 'com.nexon.bluearchive' }}
+      game_version: ${{ needs.inspect-apk.outputs.version }}
+    secrets: inherit

@@ -1,0 +1,294 @@
+name: Release Chain
+
+on:
+  workflow_call:
+    inputs:
+      package: { type: string, required: true }
+      game_version: { type: string, required: true }
+  workflow_dispatch:
+    inputs:
+      package: { type: choice, required: true, options: [com.nexon.bluearchive, com.YostarJP.BlueArchive] }
+      game_version: { type: string, required: true }
+
+permissions: {}
+concurrency: { group: "release-chain-${{ inputs.package }}", cancel-in-progress: false }
+
+env:
+  CHAIN_LIB: |
+    dispatch() {
+      local wf=$1 rid; shift
+      rid=$(gh api "repos/$GH_REPO/actions/workflows/$wf/dispatches" -f ref=master -F return_run_details=true "$@" --jq '.workflow_run_id // empty')
+      : "${rid:?dispatch $wf returned no workflow_run_id}"
+      gh run watch "$rid" --exit-status
+      RUN_ID=$rid
+    }
+    merge_pr() {
+      local branch=$1 base=$2 wait_ci=${3:-1} info pr sha
+      MERGE_SHA=""
+      info=$(gh pr list --base "$base" --head "$branch" --json number,headRefOid,isCrossRepository --jq 'map(select(.isCrossRepository | not))[0] // empty | "\(.number) \(.headRefOid)"')
+      [[ -n "$info" ]] || return 0
+      read -r pr sha <<< "$info"
+      if [[ "$wait_ci" == 1 ]]; then
+        for _ in {1..6}; do [[ "$(gh pr view "$pr" --json statusCheckRollup --jq '.statusCheckRollup | length')" -gt 0 ]] && break; sleep 5; done
+        gh pr checks "$pr" --watch --fail-fast
+      elif [[ "$wait_ci" == if-any ]]; then
+        sleep 5
+        if [[ "$(gh pr view "$pr" --json statusCheckRollup --jq '.statusCheckRollup | length')" -gt 0 ]]; then gh pr checks "$pr" --watch --fail-fast; fi
+      fi
+      gh pr merge "$pr" --squash --match-head-commit "$sha"
+      MERGE_SHA=$(gh api "repos/$GH_REPO/pulls/$pr" --jq '.merge_commit_sha // empty')
+      : "${MERGE_SHA:?missing merge_commit_sha for PR #$pr}"
+    }
+    wait_wf() {
+      local wf=$1 sha=$2 rid=""
+      for _ in {1..12}; do
+        rid=$(gh run list --workflow "$wf" --commit "$sha" --event push --json databaseId --jq '.[0].databaseId // empty')
+        [[ -n "$rid" ]] && break; sleep 5
+      done
+      gh run watch "${rid:?$wf did not start for $sha}" --exit-status
+    }
+    bump_release() {
+      local wf=$1 branch=$2 rp_wf=$3 msha rid; shift 3
+      dispatch "$wf" "$@"
+      merge_pr "$branch" master 1
+      if [[ -n "$MERGE_SHA" ]]; then wait_wf "$rp_wf" "$MERGE_SHA"; else
+        msha=$(gh api "repos/$GH_REPO/commits/master" --jq .sha)
+        rid=$(gh run list --workflow "$rp_wf" --commit "$msha" --event push --json databaseId --jq '.[0].databaseId // empty')
+        if [[ -n "$rid" ]]; then gh run watch "$rid" --exit-status; fi
+      fi
+      merge_pr release-please--branches--master master if-any
+      if [[ -n "$MERGE_SHA" ]]; then wait_wf "$rp_wf" "$MERGE_SHA"; fi
+    }
+    latest_tag() {
+      local tag
+      tag=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+      [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Invalid tag: $tag"; exit 1; }
+      echo "tag=$tag" >> "$GITHUB_OUTPUT"
+    }
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      client: ${{ steps.plan.outputs.client }}
+      region: ${{ steps.plan.outputs.region }}
+      fb_branch_prefix: ${{ steps.plan.outputs.fb_branch_prefix }}
+      game_version: ${{ steps.plan.outputs.game_version }}
+    steps:
+      - id: plan
+        env: { PKG: "${{ inputs.package }}", VER: "${{ inputs.game_version }}" }
+        run: |
+          set -euo pipefail
+          [[ "$VER" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::Invalid game_version: $VER"; exit 1; }
+          case "$PKG" in
+            com.nexon.bluearchive)    client=arona; region=global; prefix=chore/generate-schema- ;;
+            com.YostarJP.BlueArchive) client=plana; region=japan;  prefix=feat/generate-schema- ;;
+            *) echo "::error::Unsupported package: $PKG"; exit 1 ;;
+          esac
+          printf 'client=%s\nregion=%s\nfb_branch_prefix=%s\ngame_version=%s\n' "$client" "$region" "$prefix" "$VER" >> "$GITHUB_OUTPUT"
+
+  flatbuffers:
+    needs: plan
+    runs-on: ubuntu-latest
+    outputs: { tag: "${{ steps.run.outputs.tag }}" }
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+          owner: arisu-archive
+          repositories: ${{ needs.plan.outputs.client }}-flatbuffers
+          permission-actions: write
+          permission-checks: read
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: read
+      - id: run
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: arisu-archive/${{ needs.plan.outputs.client }}-flatbuffers
+          BRANCH: ${{ needs.plan.outputs.fb_branch_prefix }}${{ needs.plan.outputs.game_version }}
+          VER: ${{ needs.plan.outputs.game_version }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1090
+          source <(printf '%s\n' "$CHAIN_LIB")
+          bump_release generate-schema.yml "$BRANCH" release.yml -f "inputs[version]=$VER"
+          latest_tag
+
+  protos:
+    needs: [plan, flatbuffers]
+    runs-on: ubuntu-latest
+    outputs: { tag: "${{ steps.run.outputs.tag }}" }
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+          owner: arisu-archive
+          repositories: ${{ needs.plan.outputs.client }}-protos
+          permission-actions: write
+          permission-checks: read
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: read
+      - id: run
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: arisu-archive/${{ needs.plan.outputs.client }}-protos
+          FB_TAG: ${{ needs.flatbuffers.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1090
+          source <(printf '%s\n' "$CHAIN_LIB")
+          bump_release bump-flatbuffers.yml "chore/bump-flatbuffers-$FB_TAG" release-please.yml -f "inputs[flatbuffers_version]=$FB_TAG"
+          latest_tag
+
+  go-client:
+    needs: [plan, flatbuffers, protos]
+    runs-on: ubuntu-latest
+    outputs: { tag: "${{ steps.run.outputs.tag }}" }
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+          owner: arisu-archive
+          repositories: go-${{ needs.plan.outputs.client }}
+          permission-actions: write
+          permission-checks: read
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: read
+      - id: run
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: arisu-archive/go-${{ needs.plan.outputs.client }}
+          FB_TAG: ${{ needs.flatbuffers.outputs.tag }}
+          PROTOS_TAG: ${{ needs.protos.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1090
+          source <(printf '%s\n' "$CHAIN_LIB")
+          bump_release bump-deps.yml "chore/bump-deps-$FB_TAG-$PROTOS_TAG" release-please.yml -f "inputs[flatbuffers_version]=$FB_TAG" -f "inputs[protos_version]=$PROTOS_TAG"
+          latest_tag
+
+  encoder:
+    needs: [plan, flatbuffers]
+    runs-on: ubuntu-latest
+    concurrency: { group: release-chain-protocol-encoder-go, cancel-in-progress: false }
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+          owner: arisu-archive
+          repositories: protocol-encoder-go
+          permission-actions: write
+          permission-checks: read
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: read
+      - env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: arisu-archive/protocol-encoder-go
+          CLIENT: ${{ needs.plan.outputs.client }}
+          VER: ${{ needs.plan.outputs.game_version }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1090
+          source <(printf '%s\n' "$CHAIN_LIB")
+          bump_release bump.yml "feat/update-$CLIENT-table-$VER" release-please.yml -f "inputs[go_package]=$CLIENT" -f "inputs[version]=$VER"
+
+  assets-dumper:
+    needs: [plan, flatbuffers]
+    runs-on: ubuntu-latest
+    concurrency: { group: release-chain-assets-dumper, cancel-in-progress: false }
+    outputs: { sha: "${{ steps.run.outputs.sha }}" }
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+          owner: arisu-archive
+          repositories: assets-dumper
+          permission-actions: write
+          permission-checks: read
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: read
+      - id: run
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: arisu-archive/assets-dumper
+          CLIENT: ${{ needs.plan.outputs.client }}
+          FB_TAG: ${{ needs.flatbuffers.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1090
+          source <(printf '%s\n' "$CHAIN_LIB")
+          dispatch bump.yml -f "inputs[region]=$CLIENT" -f "inputs[flatbuffers_version]=$FB_TAG"
+          merge_pr "chore/bump-$CLIENT-flatbuffers-$FB_TAG" master 1
+          sha=$(gh api "repos/$GH_REPO/commits/master" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid sha: $sha"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  data:
+    needs: [plan, go-client, encoder, assets-dumper]
+    runs-on: ubuntu-latest
+    steps:
+      - id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+          owner: arisu-archive
+          repositories: bluearchive-data
+          permission-actions: write
+          permission-checks: read
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+          permission-statuses: read
+      - env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GH_REPO: arisu-archive/bluearchive-data
+          CLIENT: ${{ needs.plan.outputs.client }}
+          REGION: ${{ needs.plan.outputs.region }}
+          VER: ${{ needs.plan.outputs.game_version }}
+          GO_TAG: ${{ needs.go-client.outputs.tag }}
+          AD_SHA: ${{ needs.assets-dumper.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1090
+          source <(printf '%s\n' "$CHAIN_LIB")
+          dispatch bump-key-tool.yml -f "inputs[key_tool]=$CLIENT" -f "inputs[version]=$GO_TAG"
+          merge_pr "chore/bump-$CLIENT-key-tool-$GO_TAG" master if-any
+          dispatch "$REGION.yml" -f "inputs[expected_client_version]=$VER" -f "inputs[assets_dumper_version]=$AD_SHA"
+          if gh run download "$RUN_ID" -n release-chain-result -D "$RUNNER_TEMP/res" 2>/dev/null; then
+            res_ver=$(tr -d '\r\n' < "$RUNNER_TEMP/res/version.txt")
+            [[ "$res_ver" =~ ^[0-9A-Za-z._-]+$ ]] || { echo "::error::Invalid resource version: $res_ver"; exit 1; }
+            merge_pr "chore/bump-$REGION-assets-$res_ver" "$REGION" 0
+            merge_pr "chore/bump-$REGION-version-$res_ver" master if-any
+          else
+            prs=$(gh pr list --state open --json headRefName,isCrossRepository)
+            assets_br=$(jq -r --arg p "chore/bump-$REGION-assets-$VER-" 'map(select((.isCrossRepository | not) and (.headRefName | startswith($p))))[0].headRefName // empty' <<< "$prs")
+            ver_br=$(jq -r --arg p "chore/bump-$REGION-version-$VER-" 'map(select((.isCrossRepository | not) and (.headRefName | startswith($p))))[0].headRefName // empty' <<< "$prs")
+            if [[ -n "$assets_br" || -n "$ver_br" ]]; then
+              if [[ -n "$assets_br" ]]; then merge_pr "$assets_br" "$REGION" 0; fi
+              if [[ -n "$ver_br" ]]; then merge_pr "$ver_br" master if-any; fi
+            else
+              cur=$(gh api "repos/$GH_REPO/contents/$REGION.txt?ref=master" -H "Accept: application/vnd.github.raw" | tr -d '\r\n')
+              [[ "$cur" == "$VER-"* ]] || { echo "::error::No artifact/PR for $VER and $REGION.txt=$cur"; exit 1; }
+            fi
+          fi

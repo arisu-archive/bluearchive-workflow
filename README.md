@@ -66,6 +66,25 @@ schedule:
 5. **Decompilation**: Advanced tools extract code, assets, and configuration files
 6. **Storage**: All artifacts are organized and uploaded to S3 with proper metadata
 
+## 🔗 Release Chain
+
+When `global.yml` or `japan.yml` uploads a new game version, it calls `.github/workflows/release-chain.yml` to propagate the release across `arisu-archive` repositories:
+
+1. `<client>-flatbuffers` (`arona` for Global, `plana` for Japan) generates schemas and publishes a release tag.
+2. `<client>-protos`, `protocol-encoder-go`, and `assets-dumper` run in parallel once FlatBuffers is released; `go-<client>` follows `<client>-protos`.
+3. `bluearchive-data` bumps the key tool, extracts region assets, and merges the assets PR followed by the version PR.
+
+Each job waits for PR CI checks before squash-merging and fails fast on errors; resume after fixing an issue via GitHub Actions **Re-run failed jobs**.
+
+- **Manual dispatch**: run **Release Chain** (`release-chain.yml`) via `workflow_dispatch` with `package` (`com.nexon.bluearchive` or `com.YostarJP.BlueArchive`) and `game_version`.
+- **Skip downstream chain**: set `skip_chain: true` when manually dispatching `global.yml` or `japan.yml` to upload APK artifacts without triggering downstream updates.
+
+### One-Time GitHub App Setup
+
+1. Create a GitHub App under `arisu-archive` with `actions: write`, `checks: read`, `contents: write`, `issues: write`, `pull-requests: write`, and `statuses: read`, and install it on all 10 chain repositories.
+2. Add the App client ID as repository/org variable `RELEASE_CHAIN_APP_CLIENT_ID` and its PEM key as secret `RELEASE_CHAIN_APP_PRIVATE_KEY`.
+3. Run the **Release Chain Doctor** workflow (`release-chain-doctor.yml`) to verify the installation matches all 10 repositories.
+
 ## 📁 Repository Structure
 
 ```
