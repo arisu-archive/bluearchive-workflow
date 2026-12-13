@@ -35,11 +35,9 @@ type Client interface {
 	RawFile(ref, path string) (content string, found bool, err error)
 	GoModRequires(ref, path string) (reqs map[string]string, found bool, err error)
 	Dispatch(workflow string, inputs map[string]string) (runID int64, err error)
-	WatchRun(runID int64) error
 	WaitPushWorkflow(workflow, sha string, required bool) error
 	FindPR(branch, base string) (*PR, error)
 	FindReleasePR() (*PR, error)
-	WaitChecks(sha string, required []string) error
 	MergePR(pr *PR, required []string) (mergeSHA string, err error)
 	LatestReleaseTag() (tag string, found bool, err error)
 	VerifyReleaseForMerge(mergeSHA string) (tag string, err error)
@@ -527,9 +525,6 @@ func (c *GHClient) resolveTagCommit(tag string) (sha string, ready bool, err err
 }
 
 func (c *GHClient) DownloadArtifact(runID int64, name, destDir string) error {
-	if err := os.RemoveAll(destDir); err != nil {
-		return fmt.Errorf("clean artifact dir %s: %w", destDir, err)
-	}
 	if _, err := c.gh("run", "download", strconv.FormatInt(runID, 10), "--repo", c.Repo, "-n", name, "-D", destDir); err != nil {
 		return fmt.Errorf("download artifact %q from run %d: %w", name, runID, err)
 	}

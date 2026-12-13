@@ -25,68 +25,70 @@ func trimLine(s string) string {
 	return strings.TrimRight(s, "\r\n")
 }
 
-// RunBumpAndRelease reuses the latest release if it already satisfies cfg.Matches;
-// otherwise ensures master matches (via dispatch + PR merge), merges the pending
-// release-please PR, and verifies the resulting tag points to the merge commit.
-func RunBumpAndRelease(c Client, cfg BumpConfig) (string, error) {
+func matchLatestRelease(c Client, matches func(ref string) (bool, error)) (string, bool, error) {
 	tag, found, err := c.LatestReleaseTag()
-	if err != nil {
-		return "", err
+	if err != nil || !found {
+		return "", false, err
 	}
-	if found {
-		ok, err := cfg.Matches(tag)
-		if err != nil {
-			return "", err
-		}
-		if ok {
-			fmt.Printf("Latest release %s already satisfies target; reusing.\n", tag)
-			return tag, nil
-		}
+	ok, err := matches(tag)
+	if err != nil || !ok {
+		return "", false, err
 	}
+	return tag, true, nil
+}
 
+func ensureMasterMatches(c Client, cfg BumpConfig) error {
 	masterOK, err := cfg.Matches("master")
 	if err != nil {
-		return "", err
+		return err
 	}
-	waitedMergedBump := false
 	if !masterOK {
 		if _, err := c.Dispatch(cfg.Workflow, cfg.Inputs); err != nil {
-			return "", err
+			return err
 		}
 		pr, err := c.FindPR(cfg.Branch, "master")
 		if err != nil {
-			return "", err
+			return err
 		}
 		if pr != nil {
 			mergeSHA, err := c.MergePR(pr, cfg.RequiredChecks)
 			if err != nil {
-				return "", err
+				return err
 			}
-			if err := c.WaitPushWorkflow(cfg.ReleaseWorkflow, mergeSHA, true); err != nil {
-				return "", err
-			}
-			waitedMergedBump = true
-		} else {
-			ok, err := cfg.Matches("master")
-			if err != nil {
-				return "", err
-			}
-			if !ok {
-				return "", fmt.Errorf("PR %s -> master not found and master does not match target", cfg.Branch)
-			}
+			return c.WaitPushWorkflow(cfg.ReleaseWorkflow, mergeSHA, true)
+		}
+		ok, err := cfg.Matches("master")
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("PR %s -> master not found and master does not match target", cfg.Branch)
 		}
 	}
-	if !waitedMergedBump {
-		masterSHA, err := c.HeadSHA("master")
-		if err != nil {
-			return "", err
-		}
-		if err := c.WaitPushWorkflow(cfg.ReleaseWorkflow, masterSHA, false); err != nil {
-			return "", err
-		}
+	masterSHA, err := c.HeadSHA("master")
+	if err != nil {
+		return err
+	}
+	return c.WaitPushWorkflow(cfg.ReleaseWorkflow, masterSHA, false)
+}
+
+// RunBumpAndRelease reuses the latest release if it already satisfies cfg.Matches;
+// otherwise ensures master matches (via dispatch + PR merge), merges the pending
+// release-please PR, and verifies the resulting tag points to the merge commit.
+func RunBumpAndRelease(c Client, cfg BumpConfig) (string, error) {
+	if tag, ok, err := matchLatestRelease(c, cfg.Matches); err != nil {
+		return "", err
+	} else if ok {
+		fmt.Printf("Latest release %s already satisfies target; reusing.\n", tag)
+		return tag, nil
+	}
+
+	if err := ensureMasterMatches(c, cfg); err != nil {
+		return "", err
 	}
 
 	var relPR *PR
+	var err error
 	for attempt := 1; attempt <= 3; attempt++ {
 		relPR, err = c.FindReleasePR()
 		if err != nil {
@@ -122,18 +124,10 @@ func RunBumpAndRelease(c Client, cfg BumpConfig) (string, error) {
 		return newTag, nil
 	}
 
-	tag, found, err = c.LatestReleaseTag()
-	if err != nil {
+	if tag, ok, err := matchLatestRelease(c, cfg.Matches); err != nil {
 		return "", err
-	}
-	if found {
-		ok, err := cfg.Matches(tag)
-		if err != nil {
-			return "", err
-		}
-		if ok {
-			return tag, nil
-		}
+	} else if ok {
+		return tag, nil
 	}
 	return "", fmt.Errorf("no release PR found and latest release does not match target")
 }
@@ -334,7 +328,11 @@ func RunData(c Client, client, region, ver, goTag, adSHA, tempDir string) error 
 		return err
 	}
 
-	resDir := filepath.Join(tempDir, "res")
+	resDir, err := os.MkdirTemp(tempDir, "release-chain-*")
+	if err != nil {
+		return fmt.Errorf("create artifact temp dir: %w", err)
+	}
+	defer os.RemoveAll(resDir)
 	if err := c.DownloadArtifact(runID, "release-chain-result", resDir); err != nil {
 		return err
 	}

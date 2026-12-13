@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,14 +16,13 @@ type fakeClient struct {
 	fileErr      map[string]error  // "ref:path" -> error
 	goModReqs    map[string]map[string]string
 	latestTag    string
-	latestErr    error
 	prs          map[string]*PR // "branch->base" -> PR
 	prErr        map[string]error
 	releasePR    *PR
 	releaseTrees map[string]string
 	branchTrees  map[string]string
-	headSHAs     map[string]string
 	artifactVer  string
+	downloadErr  error
 
 	dispatches  []string
 	mergedPRs   []int
@@ -60,8 +60,6 @@ func (f *fakeClient) Dispatch(workflow string, _ map[string]string) (int64, erro
 	return 1001, nil
 }
 
-func (f *fakeClient) WatchRun(int64) error { return nil }
-
 func (f *fakeClient) WaitPushWorkflow(wf, sha string, required bool) error {
 	f.watchedPush = append(f.watchedPush, fmt.Sprintf("%s@%s:%v", wf, sha, required))
 	return nil
@@ -77,8 +75,6 @@ func (f *fakeClient) FindPR(branch, base string) (*PR, error) {
 
 func (f *fakeClient) FindReleasePR() (*PR, error) { return f.releasePR, nil }
 
-func (f *fakeClient) WaitChecks(string, []string) error { return nil }
-
 func (f *fakeClient) MergePR(pr *PR, req []string) (string, error) {
 	f.mergedPRs = append(f.mergedPRs, pr.Number)
 	if f.onMerge != nil {
@@ -88,9 +84,6 @@ func (f *fakeClient) MergePR(pr *PR, req []string) (string, error) {
 }
 
 func (f *fakeClient) LatestReleaseTag() (string, bool, error) {
-	if f.latestErr != nil {
-		return "", false, f.latestErr
-	}
 	return f.latestTag, f.latestTag != "", nil
 }
 
@@ -102,8 +95,8 @@ func (f *fakeClient) VerifyReleaseForMerge(mergeSHA string) (string, error) {
 }
 
 func (f *fakeClient) DownloadArtifact(_ int64, _ string, destDir string) error {
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return err
+	if f.downloadErr != nil {
+		return f.downloadErr
 	}
 	return os.WriteFile(filepath.Join(destDir, "version.txt"), []byte(f.artifactVer+"\n"), 0o600)
 }
@@ -122,10 +115,7 @@ func (f *fakeClient) BranchTreeSHA(branch string) (string, error) {
 	return "", fmt.Errorf("missing branch %s", branch)
 }
 
-func (f *fakeClient) HeadSHA(branch string) (string, error) {
-	if sha, ok := f.headSHAs[branch]; ok {
-		return sha, nil
-	}
+func (f *fakeClient) HeadSHA(string) (string, error) {
 	return strings.Repeat("b", 40), nil
 }
 
@@ -308,6 +298,67 @@ func TestRunDataTreeCheckAndValidation(t *testing.T) {
 			t.Fatalf("expected invalid resource version error, got %v", err)
 		}
 	})
+
+	t.Run("merged version PR with stale patch for same APK fails final readback", func(t *testing.T) {
+		fc := &fakeClient{
+			files: map[string]string{
+				"master:key-tools/arona.txt": "v1.6.2\n",
+				"master:global.txt":          ver + "-r100\n",
+			},
+			artifactVer:  resVer,
+			releaseTrees: map[string]string{"global-" + resVer: sameTree},
+			branchTrees:  map[string]string{"global": sameTree},
+			prs: map[string]*PR{
+				"chore/bump-global-version-" + resVer + "->master": {Number: 56, HeadSHA: strings.Repeat("6", 40)},
+			},
+		}
+
+		err := RunData(fc, "arona", "global", ver, "v1.6.2", strings.Repeat("d", 40), t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "master:global.txt") {
+			t.Fatalf("expected master:global.txt mismatch error, got %v", err)
+		}
+		if len(fc.mergedPRs) != 1 || fc.mergedPRs[0] != 56 {
+			t.Fatalf("expected version PR #56 merged before readback check, got %v", fc.mergedPRs)
+		}
+	})
+
+	t.Run("failed download preserves existing tempDir/res files and ignores stale version.txt", func(t *testing.T) {
+		tmp := t.TempDir()
+		existingDir := filepath.Join(tmp, "res")
+		if err := os.MkdirAll(existingDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		unrelated := filepath.Join(existingDir, "unrelated.txt")
+		staleVer := filepath.Join(existingDir, "version.txt")
+		if err := os.WriteFile(unrelated, []byte("keep-me"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(staleVer, []byte(resVer+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		fc := &fakeClient{
+			files:       map[string]string{"master:key-tools/arona.txt": "v1.6.2\n"},
+			downloadErr: errors.New("artifact download failed"),
+			prs: map[string]*PR{
+				"chore/bump-global-version-" + resVer + "->master": {Number: 57, HeadSHA: strings.Repeat("7", 40)},
+			},
+		}
+
+		err := RunData(fc, "arona", "global", ver, "v1.6.2", strings.Repeat("d", 40), tmp)
+		if err == nil || !strings.Contains(err.Error(), "artifact download failed") {
+			t.Fatalf("expected download error, got %v", err)
+		}
+		if got, err := os.ReadFile(unrelated); err != nil || string(got) != "keep-me" {
+			t.Fatalf("pre-existing unrelated.txt was modified or removed: content=%q err=%v", got, err)
+		}
+		if got, err := os.ReadFile(staleVer); err != nil || trimLine(string(got)) != resVer {
+			t.Fatalf("pre-existing version.txt was modified or removed: content=%q err=%v", got, err)
+		}
+		if len(fc.mergedPRs) != 0 {
+			t.Fatalf("must not proceed using stale version.txt, merged=%v", fc.mergedPRs)
+		}
+	})
 }
 
 func TestRunBumpAndReleaseHappyPath(t *testing.T) {
@@ -362,6 +413,40 @@ func TestRunBumpAndReleaseHappyPath(t *testing.T) {
 	}
 	if len(fc.mergedPRs) != 2 || fc.mergedPRs[0] != 10 || fc.mergedPRs[1] != 11 {
 		t.Fatalf("expected merges [10 11], got %v", fc.mergedPRs)
+	}
+	wantPush := []string{
+		"release-please.yml@" + bumpMergeSHA + ":true",
+		"release-please.yml@" + relMergeSHA + ":true",
+	}
+	if !slices.Equal(fc.watchedPush, wantPush) {
+		t.Fatalf("watchedPush=%v, want %v", fc.watchedPush, wantPush)
+	}
+}
+
+func TestRunBumpAndReleaseRejectsMismatchedReleasedTag(t *testing.T) {
+	noSleep(t)
+	relMergeSHA := strings.Repeat("c", 40)
+	fc := &fakeClient{
+		latestTag: "v1.10.0",
+		files: map[string]string{
+			"v1.10.0:version.txt": "1.86.0",
+			"master:version.txt":  "1.87.0",
+			"v1.11.0:version.txt": "1.87.0",
+		},
+		goModReqs: map[string]map[string]string{
+			"master:go.mod":  {"github.com/arisu-archive/arona-flatbuffers": "v0.14.0"},
+			"v1.11.0:go.mod": {"github.com/arisu-archive/arona-flatbuffers": "v0.13.0"},
+		},
+		releasePR: &PR{Number: 12, HeadSHA: strings.Repeat("2", 40)},
+		onMerge:   func(*PR, []string) (string, error) { return relMergeSHA, nil },
+		onVerifyTag: func(string) (string, error) {
+			return "v1.11.0", nil
+		},
+	}
+
+	_, err := RunProtos(fc, "arona", "1.87.0", "v0.14.0", "chore/generate-protos-1.87.0")
+	if err == nil || !strings.Contains(err.Error(), "does not satisfy target check") {
+		t.Fatalf("expected released tag content mismatch error, got %v", err)
 	}
 }
 

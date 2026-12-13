@@ -43,7 +43,9 @@ func run(args []string) error {
 		return writeOutput("tag", tag)
 
 	case "protos":
-		repo, client, ver, fbTag, branch := env.req("TARGET_REPO"), env.req("CLIENT"), env.req("VER"), env.req("FB_TAG"), env.req("BRANCH")
+		repo := env.req("TARGET_REPO")
+		client, ver := env.req("CLIENT"), env.req("VER")
+		fbTag, branch := env.req("FB_TAG"), env.req("BRANCH")
 		if env.err != nil {
 			return env.err
 		}
@@ -65,7 +67,9 @@ func run(args []string) error {
 		return writeOutput("tag", tag)
 
 	case "go-client":
-		repo, client, fbTag, protosTag, encTag := env.req("TARGET_REPO"), env.req("CLIENT"), env.req("FB_TAG"), env.req("PROTOS_TAG"), env.req("ENC_TAG")
+		repo := env.req("TARGET_REPO")
+		client := env.req("CLIENT")
+		fbTag, protosTag, encTag := env.req("FB_TAG"), env.req("PROTOS_TAG"), env.req("ENC_TAG")
 		if env.err != nil {
 			return env.err
 		}
@@ -93,11 +97,7 @@ func run(args []string) error {
 		if env.err != nil {
 			return env.err
 		}
-		tempDir := os.Getenv("RUNNER_TEMP")
-		if tempDir == "" {
-			tempDir = os.TempDir()
-		}
-		return RunData(NewGHClient(repo), client, region, ver, goTag, adSHA, tempDir)
+		return RunData(NewGHClient(repo), client, region, ver, goTag, adSHA, os.Getenv("RUNNER_TEMP"))
 
 	default:
 		return fmt.Errorf("unknown stage %q", stage)
