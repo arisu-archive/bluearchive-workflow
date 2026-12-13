@@ -56,7 +56,8 @@ env:
         rid=$(gh run list --workflow "$rp_wf" --commit "$msha" --event push --json databaseId --jq '.[0].databaseId // empty')
         if [[ -n "$rid" ]]; then gh run watch "$rid" --exit-status; fi
       fi
-      merge_pr release-please--branches--master master if-any
+      merge_pr "release-please--branches--master--components--${GH_REPO#*/}" master if-any
+      if [[ -z "$MERGE_SHA" ]]; then merge_pr release-please--branches--master master if-any; fi
       if [[ -n "$MERGE_SHA" ]]; then wait_wf "$rp_wf" "$MERGE_SHA"; fi
     }
     latest_tag() {
