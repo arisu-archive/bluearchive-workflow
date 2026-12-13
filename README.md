@@ -74,7 +74,7 @@ When `global.yml` or `japan.yml` uploads a new game version, it calls `.github/w
 2. `<client>-protos` generates protos against the new FlatBuffers release (`flatbuffers -> protos -> protocol-encoder-go -> go-<client>`), while `assets-dumper` updates in parallel after FlatBuffers.
 3. `bluearchive-data` bumps the key tool, extracts region assets with the updated `assets-dumper`, and merges the assets PR followed by the version PR.
 
-Each job waits for PR CI checks before squash-merging and fails fast on errors; resume after fixing an issue via GitHub Actions **Re-run failed jobs**.
+Stage coordination is implemented in the stdlib-only Go CLI under `tools/release-chain/`. Code-repository jobs wait for required PR CI checks before squash-merging (`bluearchive-data` pure-data PRs have no CI checks), and re-runs verify published release versions, `go.mod`/version files, and `bluearchive-data` release/branch trees before reusing or advancing. Jobs fail fast on errors so you can resume via GitHub Actions **Re-run failed jobs**.
 
 - **Manual dispatch**: run **Release Chain** (`release-chain.yml`) via `workflow_dispatch` with `package` (`com.nexon.bluearchive` or `com.YostarJP.BlueArchive`) and `game_version`.
 - **Skip downstream chain**: set `skip_chain: true` when manually dispatching `global.yml` or `japan.yml` to upload APK artifacts without triggering downstream updates.
@@ -94,13 +94,16 @@ Each job waits for PR CI checks before squash-merging and fails fast on errors; 
 │   │   │   └── action.yml       # Action definition
 │   ├── workflows/
 │   │   ├── global.yml           # Global workflow
-│   │   └── japan.yml            # Japan workflow
+│   │   ├── japan.yml            # Japan workflow
+│   │   └── release-chain.yml    # Downstream release chain workflow
 ├── scripts/
 │   ├── download.sh              # APK downloader
 │   ├── extract-version.sh       # Version extractor
 │   ├── decompile.sh             # Decompilation utilities
 │   ├── upload.sh                # S3 upload handler
 │   └── dump_config.py           # Config file analyzer
+├── tools/
+│   └── release-chain/           # Stdlib Go CLI for release-chain stages
 ├── LICENSE                      # MIT License
 └── README.md                    # This file
 ```
