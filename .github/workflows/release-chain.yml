@@ -25,6 +25,7 @@ jobs:
       region: ${{ steps.plan.outputs.region }}
       fb_branch_prefix: ${{ steps.plan.outputs.fb_branch_prefix }}
       protos_branch_prefix: ${{ steps.plan.outputs.protos_branch_prefix }}
+      dao_branch_prefix: ${{ steps.plan.outputs.dao_branch_prefix }}
       game_version: ${{ steps.plan.outputs.game_version }}
     steps:
       - name: Plan release chain targets
@@ -36,12 +37,12 @@ jobs:
           set -euo pipefail
           [[ "$VER" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::Invalid game_version: $VER"; exit 1; }
           case "$PKG" in
-            com.nexon.bluearchive)    client=arona; region=global; fb_prefix=chore/generate-schema-; protos_prefix=chore/generate-protos- ;;
-            com.YostarJP.BlueArchive) client=plana; region=japan;  fb_prefix=feat/generate-schema-;  protos_prefix=feat/generate-protos- ;;
+            com.nexon.bluearchive)    client=arona; region=global; fb_prefix=chore/generate-schema-; protos_prefix=chore/generate-protos-; dao_prefix=chore/generate-dao- ;;
+            com.YostarJP.BlueArchive) client=plana; region=japan;  fb_prefix=feat/generate-schema-;  protos_prefix=feat/generate-protos-;  dao_prefix=feat/generate-dao- ;;
             *) echo "::error::Unsupported package: $PKG"; exit 1 ;;
           esac
-          printf 'client=%s\nregion=%s\nfb_branch_prefix=%s\nprotos_branch_prefix=%s\ngame_version=%s\n' \
-            "$client" "$region" "$fb_prefix" "$protos_prefix" "$VER" >> "$GITHUB_OUTPUT"
+          printf 'client=%s\nregion=%s\nfb_branch_prefix=%s\nprotos_branch_prefix=%s\ndao_branch_prefix=%s\ngame_version=%s\n' \
+            "$client" "$region" "$fb_prefix" "$protos_prefix" "$dao_prefix" "$VER" >> "$GITHUB_OUTPUT"
 
   flatbuffers:
     needs: plan
@@ -91,6 +92,18 @@ jobs:
       BRANCH: ${{ needs.plan.outputs.protos_branch_prefix }}${{ needs.plan.outputs.game_version }}
     steps: *run-stage
 
+  dao:
+    needs: [plan, flatbuffers]
+    runs-on: ubuntu-latest
+    outputs: { tag: "${{ steps.run.outputs.tag }}" }
+    env:
+      TARGET_REPO: ${{ needs.plan.outputs.client }}-dao
+      CLIENT: ${{ needs.plan.outputs.client }}
+      VER: ${{ needs.plan.outputs.game_version }}
+      FB_TAG: ${{ needs.flatbuffers.outputs.tag }}
+      BRANCH: ${{ needs.plan.outputs.dao_branch_prefix }}${{ needs.plan.outputs.game_version }}
+    steps: *run-stage
+
   encoder:
     needs: [plan, protos]
     runs-on: ubuntu-latest
@@ -116,7 +129,7 @@ jobs:
     steps: *run-stage
 
   assets-dumper:
-    needs: [plan, flatbuffers]
+    needs: [plan, flatbuffers, dao]
     runs-on: ubuntu-latest
     concurrency: { group: release-chain-assets-dumper, cancel-in-progress: false }
     outputs: { sha: "${{ steps.run.outputs.sha }}" }
@@ -124,6 +137,7 @@ jobs:
       TARGET_REPO: assets-dumper
       CLIENT: ${{ needs.plan.outputs.client }}
       FB_TAG: ${{ needs.flatbuffers.outputs.tag }}
+      DAO_TAG: ${{ needs.dao.outputs.tag }}
     steps: *run-stage
 
   data:

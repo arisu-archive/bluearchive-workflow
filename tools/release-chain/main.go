@@ -25,7 +25,7 @@ func (e *envReader) req(name string) string {
 
 func run(args []string) error {
 	if len(args) != 1 {
-		return fmt.Errorf("usage: release-chain <flatbuffers|protos|encoder|go-client|assets-dumper|data>")
+		return fmt.Errorf("usage: release-chain <flatbuffers|protos|dao|encoder|go-client|assets-dumper|data>")
 	}
 	stage := args[0]
 
@@ -50,6 +50,19 @@ func run(args []string) error {
 			return env.err
 		}
 		tag, err := RunProtos(NewGHClient(repo), client, ver, fbTag, branch)
+		if err != nil {
+			return err
+		}
+		return writeOutput("tag", tag)
+
+	case "dao":
+		repo := env.req("TARGET_REPO")
+		client, ver := env.req("CLIENT"), env.req("VER")
+		fbTag, branch := env.req("FB_TAG"), env.req("BRANCH")
+		if env.err != nil {
+			return env.err
+		}
+		tag, err := RunDAO(NewGHClient(repo), client, ver, fbTag, branch)
 		if err != nil {
 			return err
 		}
@@ -80,11 +93,11 @@ func run(args []string) error {
 		return writeOutput("tag", tag)
 
 	case "assets-dumper":
-		repo, client, fbTag := env.req("TARGET_REPO"), env.req("CLIENT"), env.req("FB_TAG")
+		repo, client, fbTag, daoTag := env.req("TARGET_REPO"), env.req("CLIENT"), env.req("FB_TAG"), env.req("DAO_TAG")
 		if env.err != nil {
 			return env.err
 		}
-		sha, err := RunAssetsDumper(NewGHClient(repo), client, fbTag)
+		sha, err := RunAssetsDumper(NewGHClient(repo), client, fbTag, daoTag)
 		if err != nil {
 			return err
 		}

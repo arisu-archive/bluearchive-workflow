@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,11 @@ import (
 	"testing"
 	"time"
 )
+
+type dispatchCall struct {
+	workflow string
+	inputs   map[string]string
+}
 
 type fakeClient struct {
 	files        map[string]string // "ref:path" -> content
@@ -21,16 +27,20 @@ type fakeClient struct {
 	releasePR    *PR
 	releaseTrees map[string]string
 	branchTrees  map[string]string
+	headSHA      string
 	artifactVer  string
 	downloadErr  error
 
-	dispatches  []string
-	mergedPRs   []int
-	watchedPush []string
-	goModReads  int
-	onDispatch  func(wf string) (int64, error)
-	onMerge     func(pr *PR, req []string) (string, error)
-	onVerifyTag func(mergeSHA string) (string, error)
+	dispatches    []string
+	dispatchCalls []dispatchCall
+	prLookups     []string
+	mergedPRs     []int
+	mergeChecks   [][]string
+	watchedPush   []string
+	goModReads    int
+	onDispatch    func(wf string) (int64, error)
+	onMerge       func(pr *PR, req []string) (string, error)
+	onVerifyTag   func(mergeSHA string) (string, error)
 }
 
 func (f *fakeClient) RawFile(ref, path string) (string, bool, error) {
@@ -52,8 +62,12 @@ func (f *fakeClient) GoModRequires(ref, path string) (map[string]string, bool, e
 	return reqs, ok, nil
 }
 
-func (f *fakeClient) Dispatch(workflow string, _ map[string]string) (int64, error) {
+func (f *fakeClient) Dispatch(workflow string, inputs map[string]string) (int64, error) {
 	f.dispatches = append(f.dispatches, workflow)
+	f.dispatchCalls = append(f.dispatchCalls, dispatchCall{
+		workflow: workflow,
+		inputs:   maps.Clone(inputs),
+	})
 	if f.onDispatch != nil {
 		return f.onDispatch(workflow)
 	}
@@ -67,6 +81,7 @@ func (f *fakeClient) WaitPushWorkflow(wf, sha string, required bool) error {
 
 func (f *fakeClient) FindPR(branch, base string) (*PR, error) {
 	key := branch + "->" + base
+	f.prLookups = append(f.prLookups, key)
 	if err := f.prErr[key]; err != nil {
 		return nil, err
 	}
@@ -77,6 +92,7 @@ func (f *fakeClient) FindReleasePR() (*PR, error) { return f.releasePR, nil }
 
 func (f *fakeClient) MergePR(pr *PR, req []string) (string, error) {
 	f.mergedPRs = append(f.mergedPRs, pr.Number)
+	f.mergeChecks = append(f.mergeChecks, slices.Clone(req))
 	if f.onMerge != nil {
 		return f.onMerge(pr, req)
 	}
@@ -116,6 +132,9 @@ func (f *fakeClient) BranchTreeSHA(branch string) (string, error) {
 }
 
 func (f *fakeClient) HeadSHA(string) (string, error) {
+	if f.headSHA != "" {
+		return f.headSHA, nil
+	}
 	return strings.Repeat("b", 40), nil
 }
 
@@ -531,4 +550,764 @@ func TestGHClientVerifyReleasePeelsAnnotatedTagWithRetry(t *testing.T) {
 	if err != nil || tag != "v1.2.3" || tagAttempts != 2 {
 		t.Fatalf("got (%q, %v) attempts=%d, want (v1.2.3, nil) attempts=2", tag, err, tagAttempts)
 	}
+}
+
+func TestRunDAOBothClientsHappyPath(t *testing.T) {
+	noSleep(t)
+	cases := []struct {
+		name       string
+		client     string
+		oldVer     string
+		newVer     string
+		oldFB      string
+		newFB      string
+		branch     string
+		oldRelease string
+		newRelease string
+	}{
+		{
+			name:       "plana JP",
+			client:     "plana",
+			oldVer:     "1.74.470000",
+			newVer:     "1.75.479435",
+			oldFB:      "v0.19.0",
+			newFB:      "v0.20.0",
+			branch:     "feat/generate-dao-1.75.479435",
+			oldRelease: "v1.1.0",
+			newRelease: "v1.2.3",
+		},
+		{
+			name:       "arona Global",
+			client:     "arona",
+			oldVer:     "1.95.480000",
+			newVer:     "1.96.484093",
+			oldFB:      "v0.14.0",
+			newFB:      "v0.15.0",
+			branch:     "chore/generate-dao-1.96.484093",
+			oldRelease: "v2.2.0",
+			newRelease: "v2.3.4",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fbMod := "github.com/arisu-archive/" + tc.client + "-flatbuffers"
+			bumpMergeSHA := strings.Repeat("a", 40)
+			relMergeSHA := strings.Repeat("b", 40)
+
+			fc := &fakeClient{
+				latestTag: tc.oldRelease,
+				files: map[string]string{
+					tc.oldRelease + ":version.txt": tc.oldVer,
+					"master:version.txt":           tc.oldVer,
+				},
+				goModReqs: map[string]map[string]string{
+					tc.oldRelease + ":go.mod": {fbMod: tc.oldFB},
+					"master:go.mod":           {fbMod: tc.oldFB},
+				},
+				prs: map[string]*PR{},
+			}
+			fc.onDispatch = func(wf string) (int64, error) {
+				fc.prs[tc.branch+"->master"] = &PR{Number: 20, HeadSHA: strings.Repeat("1", 40)}
+				return 3001, nil
+			}
+			fc.onMerge = func(pr *PR, _ []string) (string, error) {
+				switch pr.Number {
+				case 20:
+					fc.files["master:version.txt"] = tc.newVer
+					fc.goModReqs["master:go.mod"] = map[string]string{fbMod: tc.newFB}
+					fc.releasePR = &PR{Number: 21, HeadSHA: strings.Repeat("2", 40)}
+					return bumpMergeSHA, nil
+				case 21:
+					return relMergeSHA, nil
+				default:
+					return "", fmt.Errorf("unexpected PR #%d", pr.Number)
+				}
+			}
+			fc.onVerifyTag = func(mergeSHA string) (string, error) {
+				if mergeSHA != relMergeSHA {
+					return "", fmt.Errorf("verified wrong sha %s", mergeSHA)
+				}
+				fc.files[tc.newRelease+":version.txt"] = tc.newVer
+				fc.goModReqs[tc.newRelease+":go.mod"] = map[string]string{fbMod: tc.newFB}
+				return tc.newRelease, nil
+			}
+
+			tag, err := RunDAO(fc, tc.client, tc.newVer, tc.newFB, tc.branch)
+			if err != nil {
+				t.Fatalf("RunDAO failed: %v", err)
+			}
+			if tag != tc.newRelease {
+				t.Fatalf("got tag %q, want %q", tag, tc.newRelease)
+			}
+			if len(fc.dispatchCalls) != 1 || fc.dispatchCalls[0].workflow != "generate.yml" {
+				t.Fatalf("unexpected dispatches: %+v", fc.dispatchCalls)
+			}
+			wantInputs := map[string]string{"version": tc.newVer, "flatbuffers_version": tc.newFB}
+			if !maps.Equal(fc.dispatchCalls[0].inputs, wantInputs) {
+				t.Fatalf("dispatch inputs=%v, want %v", fc.dispatchCalls[0].inputs, wantInputs)
+			}
+			wantPRLookup := []string{tc.branch + "->master"}
+			if !slices.Equal(fc.prLookups, wantPRLookup) {
+				t.Fatalf("prLookups=%v, want %v", fc.prLookups, wantPRLookup)
+			}
+			if !slices.Equal(fc.mergedPRs, []int{20, 21}) {
+				t.Fatalf("mergedPRs=%v, want [20 21]", fc.mergedPRs)
+			}
+			for i, checks := range fc.mergeChecks {
+				if !slices.Equal(checks, []string{"verify"}) {
+					t.Fatalf("mergeChecks[%d]=%v, want [verify]", i, checks)
+				}
+			}
+			wantPush := []string{
+				"release-please.yml@" + bumpMergeSHA + ":true",
+				"release-please.yml@" + relMergeSHA + ":true",
+			}
+			if !slices.Equal(fc.watchedPush, wantPush) {
+				t.Fatalf("watchedPush=%v, want %v", fc.watchedPush, wantPush)
+			}
+		})
+	}
+}
+
+func TestSameAPKVersionPropagatesThroughDAOAndAssetsDumper(t *testing.T) {
+	noSleep(t)
+	cases := []struct {
+		name           string
+		client         string
+		sameAPKVer     string
+		oldFB          string
+		correctedFB    string
+		oldDAO         string
+		newDAO         string
+		daoBranch      string
+		dumperPRBranch string
+	}{
+		{
+			name:           "plana same APK version corrected flatbuffers",
+			client:         "plana",
+			sameAPKVer:     "1.75.479435",
+			oldFB:          "v0.20.0",
+			correctedFB:    "v0.20.1",
+			oldDAO:         "v1.3.0",
+			newDAO:         "v1.3.1",
+			daoBranch:      "feat/generate-dao-1.75.479435",
+			dumperPRBranch: "chore/bump-plana-deps-v0.20.1-v1.3.1",
+		},
+		{
+			name:           "arona same APK version corrected flatbuffers",
+			client:         "arona",
+			sameAPKVer:     "1.96.484093",
+			oldFB:          "v0.15.0",
+			correctedFB:    "v0.15.1",
+			oldDAO:         "v1.4.0",
+			newDAO:         "v1.4.1",
+			daoBranch:      "chore/generate-dao-1.96.484093",
+			dumperPRBranch: "chore/bump-arona-deps-v0.15.1-v1.4.1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fbMod := "github.com/arisu-archive/" + tc.client + "-flatbuffers"
+			daoMod := "github.com/arisu-archive/" + tc.client + "-dao"
+
+			daoBumpSHA := strings.Repeat("a", 40)
+			daoRelSHA := strings.Repeat("b", 40)
+			daoClient := &fakeClient{
+				latestTag: tc.oldDAO,
+				files: map[string]string{
+					tc.oldDAO + ":version.txt": tc.sameAPKVer,
+					"master:version.txt":       tc.sameAPKVer,
+				},
+				goModReqs: map[string]map[string]string{
+					tc.oldDAO + ":go.mod": {fbMod: tc.oldFB},
+					"master:go.mod":       {fbMod: tc.oldFB},
+				},
+				prs: map[string]*PR{},
+			}
+			daoClient.onDispatch = func(wf string) (int64, error) {
+				daoClient.prs[tc.daoBranch+"->master"] = &PR{Number: 30, HeadSHA: strings.Repeat("3", 40)}
+				return 4001, nil
+			}
+			daoClient.onMerge = func(pr *PR, _ []string) (string, error) {
+				if pr.Number == 30 {
+					daoClient.goModReqs["master:go.mod"] = map[string]string{fbMod: tc.correctedFB}
+					daoClient.releasePR = &PR{Number: 31, HeadSHA: strings.Repeat("4", 40)}
+					return daoBumpSHA, nil
+				}
+				return daoRelSHA, nil
+			}
+			daoClient.onVerifyTag = func(mergeSHA string) (string, error) {
+				daoClient.files[tc.newDAO+":version.txt"] = tc.sameAPKVer
+				daoClient.goModReqs[tc.newDAO+":go.mod"] = map[string]string{fbMod: tc.correctedFB}
+				return tc.newDAO, nil
+			}
+
+			releasedDAO, err := RunDAO(daoClient, tc.client, tc.sameAPKVer, tc.correctedFB, tc.daoBranch)
+			if err != nil {
+				t.Fatalf("RunDAO failed: %v", err)
+			}
+			if releasedDAO != tc.newDAO {
+				t.Fatalf("got releasedDAO %q, want %q", releasedDAO, tc.newDAO)
+			}
+
+			dumperMergeSHA := strings.Repeat("d", 40)
+			dumperClient := &fakeClient{
+				goModReqs: map[string]map[string]string{
+					"master:go.mod": {fbMod: tc.oldFB, daoMod: tc.oldDAO},
+				},
+				prs: map[string]*PR{},
+			}
+			dumperClient.onDispatch = func(wf string) (int64, error) {
+				dumperClient.prs[tc.dumperPRBranch+"->master"] = &PR{Number: 40, HeadSHA: strings.Repeat("5", 40)}
+				return 5001, nil
+			}
+			dumperClient.onMerge = func(pr *PR, _ []string) (string, error) {
+				dumperClient.goModReqs[dumperMergeSHA+":go.mod"] = map[string]string{
+					fbMod:  tc.correctedFB,
+					daoMod: releasedDAO,
+				}
+				return dumperMergeSHA, nil
+			}
+
+			gotSHA, err := RunAssetsDumper(dumperClient, tc.client, tc.correctedFB, releasedDAO)
+			if err != nil {
+				t.Fatalf("RunAssetsDumper failed: %v", err)
+			}
+			if gotSHA != dumperMergeSHA {
+				t.Fatalf("got sha %q, want %q", gotSHA, dumperMergeSHA)
+			}
+			wantInputs := map[string]string{
+				"region":              tc.client,
+				"flatbuffers_version": tc.correctedFB,
+				"dao_version":         releasedDAO,
+			}
+			if len(dumperClient.dispatchCalls) != 1 || dumperClient.dispatchCalls[0].workflow != "bump.yml" || !maps.Equal(dumperClient.dispatchCalls[0].inputs, wantInputs) {
+				t.Fatalf("unexpected dumper dispatch: %+v", dumperClient.dispatchCalls)
+			}
+			if !slices.Equal(dumperClient.prLookups, []string{tc.dumperPRBranch + "->master"}) {
+				t.Fatalf("prLookups=%v, want [%s->master]", dumperClient.prLookups, tc.dumperPRBranch)
+			}
+		})
+	}
+}
+
+func TestRunDAOIdempotentWhenLatestMatches(t *testing.T) {
+	noSleep(t)
+	for _, tc := range []struct {
+		client, ver, fbTag, branch, tag string
+	}{
+		{"plana", "1.75.479435", "v0.20.0", "feat/generate-dao-1.75.479435", "v1.2.0"},
+		{"arona", "1.96.484093", "v0.15.0", "chore/generate-dao-1.96.484093", "v1.5.0"},
+	} {
+		t.Run(tc.client, func(t *testing.T) {
+			fbMod := "github.com/arisu-archive/" + tc.client + "-flatbuffers"
+			fc := &fakeClient{
+				latestTag: tc.tag,
+				files:     map[string]string{tc.tag + ":version.txt": tc.ver + "\n"},
+				goModReqs: map[string]map[string]string{tc.tag + ":go.mod": {fbMod: tc.fbTag}},
+				releasePR: &PR{Number: 99, HeadSHA: strings.Repeat("9", 40)},
+			}
+			got, err := RunDAO(fc, tc.client, tc.ver, tc.fbTag, tc.branch)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.tag {
+				t.Fatalf("got %q, want %q", got, tc.tag)
+			}
+			if len(fc.dispatches) != 0 || len(fc.mergedPRs) != 0 {
+				t.Fatalf("expected zero writes, got dispatches=%v merges=%v", fc.dispatches, fc.mergedPRs)
+			}
+		})
+	}
+}
+
+func TestRunDAONegativeControls(t *testing.T) {
+	noSleep(t)
+
+	t.Run("missing or invalid inputs fail before any client call", func(t *testing.T) {
+		badCases := []struct {
+			name, client, ver, fbTag, branch string
+		}{
+			{"empty fbTag", "plana", "1.75.479435", "", "feat/generate-dao-1.75.479435"},
+			{"non-semver fbTag", "arona", "1.96.484093", "latest", "chore/generate-dao-1.96.484093"},
+			{"empty version", "plana", "", "v0.20.0", "feat/generate-dao-1.75.479435"},
+			{"empty branch", "arona", "1.96.484093", "v0.15.0", ""},
+			{"invalid client", "unknown", "1.75.479435", "v0.20.0", "feat/generate-dao-1.75.479435"},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				fc := &fakeClient{}
+				if _, err := RunDAO(fc, tc.client, tc.ver, tc.fbTag, tc.branch); err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+				if len(fc.dispatches) != 0 || len(fc.mergedPRs) != 0 || fc.goModReads != 0 {
+					t.Fatalf("expected zero client activity, got dispatches=%v merges=%v reads=%d", fc.dispatches, fc.mergedPRs, fc.goModReads)
+				}
+			})
+		}
+	})
+
+	t.Run("unreleased repo never infers planned v1.0.0 tag", func(t *testing.T) {
+		fc := &fakeClient{
+			latestTag: "",
+			files:     map[string]string{"master:version.txt": "1.75.479435"},
+			goModReqs: map[string]map[string]string{
+				"master:go.mod": {"github.com/arisu-archive/plana-flatbuffers": "v0.20.0"},
+			},
+			releasePR: nil,
+		}
+		if _, err := RunDAO(fc, "plana", "1.75.479435", "v0.20.0", "feat/generate-dao-1.75.479435"); err == nil || !strings.Contains(err.Error(), "no release PR found") {
+			t.Fatalf("expected missing release error, got %v", err)
+		}
+	})
+
+	t.Run("released tag with stale flatbuffers rejected", func(t *testing.T) {
+		relMergeSHA := strings.Repeat("e", 40)
+		fc := &fakeClient{
+			latestTag: "v1.0.0",
+			files: map[string]string{
+				"v1.0.0:version.txt": "1.74.0",
+				"master:version.txt": "1.75.479435",
+				"v1.1.0:version.txt": "1.75.479435",
+			},
+			goModReqs: map[string]map[string]string{
+				"master:go.mod": {"github.com/arisu-archive/plana-flatbuffers": "v0.20.0"},
+				"v1.1.0:go.mod": {"github.com/arisu-archive/plana-flatbuffers": "v0.19.0"},
+			},
+			releasePR:   &PR{Number: 15, HeadSHA: strings.Repeat("2", 40)},
+			onMerge:     func(*PR, []string) (string, error) { return relMergeSHA, nil },
+			onVerifyTag: func(string) (string, error) { return "v1.1.0", nil },
+		}
+		if _, err := RunDAO(fc, "plana", "1.75.479435", "v0.20.0", "feat/generate-dao-1.75.479435"); err == nil || !strings.Contains(err.Error(), "does not satisfy target check") {
+			t.Fatalf("expected target mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("orphan branch stops DAO stage", func(t *testing.T) {
+		fc := &fakeClient{
+			latestTag: "v1.0.0",
+			files:     map[string]string{"v1.0.0:version.txt": "1.95.0", "master:version.txt": "1.95.0"},
+			prErr: map[string]error{
+				"chore/generate-dao-1.96.484093->master": errors.New("orphan branch chore/generate-dao-1.96.484093 exists without an open PR"),
+			},
+		}
+		if _, err := RunDAO(fc, "arona", "1.96.484093", "v0.15.0", "chore/generate-dao-1.96.484093"); err == nil || !strings.Contains(err.Error(), "orphan branch") {
+			t.Fatalf("expected orphan branch error, got %v", err)
+		}
+		if len(fc.mergedPRs) != 0 {
+			t.Fatalf("expected zero merges, got %v", fc.mergedPRs)
+		}
+	})
+
+	t.Run("failed verify check aborts before release PR", func(t *testing.T) {
+		fc := &fakeClient{
+			latestTag: "v1.0.0",
+			files:     map[string]string{"v1.0.0:version.txt": "1.95.0", "master:version.txt": "1.95.0"},
+			prs:       map[string]*PR{},
+			releasePR: &PR{Number: 99, HeadSHA: strings.Repeat("9", 40)},
+		}
+		fc.onDispatch = func(string) (int64, error) {
+			fc.prs["chore/generate-dao-1.96.484093->master"] = &PR{Number: 16, HeadSHA: strings.Repeat("6", 40)}
+			return 6001, nil
+		}
+		fc.onMerge = func(pr *PR, req []string) (string, error) {
+			if !slices.Equal(req, []string{"verify"}) {
+				t.Errorf("unexpected required checks %v", req)
+			}
+			return "", errors.New(`required check "verify" concluded failure`)
+		}
+		if _, err := RunDAO(fc, "arona", "1.96.484093", "v0.15.0", "chore/generate-dao-1.96.484093"); err == nil || !strings.Contains(err.Error(), "verify") {
+			t.Fatalf("expected verify failure error, got %v", err)
+		}
+		if !slices.Equal(fc.mergedPRs, []int{16}) {
+			t.Fatalf("must stop after failed generate PR merge, merged=%v", fc.mergedPRs)
+		}
+	})
+}
+
+func TestRunAssetsDumperBothClientsAndCombinations(t *testing.T) {
+	noSleep(t)
+	cases := []struct {
+		name           string
+		client         string
+		masterFB       string
+		masterDAO      string
+		targetFB       string
+		targetDAO      string
+		expectedBranch string
+	}{
+		{
+			name:           "plana both upgraded",
+			client:         "plana",
+			masterFB:       "v0.19.0",
+			masterDAO:      "v1.0.0",
+			targetFB:       "v0.20.0",
+			targetDAO:      "v1.1.0",
+			expectedBranch: "chore/bump-plana-deps-v0.20.0-v1.1.0",
+		},
+		{
+			name:           "plana same flatbuffers new dao cannot be suppressed",
+			client:         "plana",
+			masterFB:       "v0.20.0",
+			masterDAO:      "v1.0.0",
+			targetFB:       "v0.20.0",
+			targetDAO:      "v1.1.0",
+			expectedBranch: "chore/bump-plana-deps-v0.20.0-v1.1.0",
+		},
+		{
+			name:           "plana new flatbuffers same dao",
+			client:         "plana",
+			masterFB:       "v0.19.0",
+			masterDAO:      "v1.1.0",
+			targetFB:       "v0.20.0",
+			targetDAO:      "v1.1.0",
+			expectedBranch: "chore/bump-plana-deps-v0.20.0-v1.1.0",
+		},
+		{
+			name:           "arona both upgraded",
+			client:         "arona",
+			masterFB:       "v0.14.0",
+			masterDAO:      "v1.2.0",
+			targetFB:       "v0.15.0",
+			targetDAO:      "v1.3.0",
+			expectedBranch: "chore/bump-arona-deps-v0.15.0-v1.3.0",
+		},
+		{
+			name:           "arona same flatbuffers new dao cannot be suppressed",
+			client:         "arona",
+			masterFB:       "v0.15.0",
+			masterDAO:      "v1.2.0",
+			targetFB:       "v0.15.0",
+			targetDAO:      "v1.3.0",
+			expectedBranch: "chore/bump-arona-deps-v0.15.0-v1.3.0",
+		},
+		{
+			name:           "arona new flatbuffers same dao",
+			client:         "arona",
+			masterFB:       "v0.14.0",
+			masterDAO:      "v1.3.0",
+			targetFB:       "v0.15.0",
+			targetDAO:      "v1.3.0",
+			expectedBranch: "chore/bump-arona-deps-v0.15.0-v1.3.0",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fbMod := "github.com/arisu-archive/" + tc.client + "-flatbuffers"
+			daoMod := "github.com/arisu-archive/" + tc.client + "-dao"
+			mergeSHA := strings.Repeat("c", 40)
+
+			fc := &fakeClient{
+				goModReqs: map[string]map[string]string{
+					"master:go.mod": {fbMod: tc.masterFB, daoMod: tc.masterDAO},
+				},
+				prs: map[string]*PR{},
+			}
+			fc.onDispatch = func(wf string) (int64, error) {
+				fc.prs[tc.expectedBranch+"->master"] = &PR{Number: 70, HeadSHA: strings.Repeat("7", 40)}
+				return 7001, nil
+			}
+			fc.onMerge = func(pr *PR, _ []string) (string, error) {
+				fc.goModReqs[mergeSHA+":go.mod"] = map[string]string{
+					fbMod:  tc.targetFB,
+					daoMod: tc.targetDAO,
+				}
+				return mergeSHA, nil
+			}
+
+			gotSHA, err := RunAssetsDumper(fc, tc.client, tc.targetFB, tc.targetDAO)
+			if err != nil {
+				t.Fatalf("RunAssetsDumper failed: %v", err)
+			}
+			if gotSHA != mergeSHA {
+				t.Fatalf("got sha %q, want %q", gotSHA, mergeSHA)
+			}
+			if len(fc.dispatchCalls) != 1 || fc.dispatchCalls[0].workflow != "bump.yml" {
+				t.Fatalf("unexpected dispatches: %+v", fc.dispatchCalls)
+			}
+			wantInputs := map[string]string{
+				"region":              tc.client,
+				"flatbuffers_version": tc.targetFB,
+				"dao_version":         tc.targetDAO,
+			}
+			if !maps.Equal(fc.dispatchCalls[0].inputs, wantInputs) {
+				t.Fatalf("dispatch inputs=%v, want %v", fc.dispatchCalls[0].inputs, wantInputs)
+			}
+			if !slices.Equal(fc.prLookups, []string{tc.expectedBranch + "->master"}) {
+				t.Fatalf("prLookups=%v, want [%s->master]", fc.prLookups, tc.expectedBranch)
+			}
+			if !slices.Equal(fc.mergedPRs, []int{70}) {
+				t.Fatalf("mergedPRs=%v, want [70]", fc.mergedPRs)
+			}
+			wantChecks := []string{"Run Tests", "Code Quality"}
+			if len(fc.mergeChecks) != 1 || !slices.Equal(fc.mergeChecks[0], wantChecks) {
+				t.Fatalf("mergeChecks=%v, want [%v]", fc.mergeChecks, wantChecks)
+			}
+		})
+	}
+}
+
+func TestRunAssetsDumperIdempotentWhenBothMatch(t *testing.T) {
+	noSleep(t)
+	for _, tc := range []struct {
+		client, fbTag, daoTag string
+	}{
+		{"plana", "v0.20.0", "v1.1.0"},
+		{"arona", "v0.15.0", "v1.3.0"},
+	} {
+		t.Run(tc.client, func(t *testing.T) {
+			fbMod := "github.com/arisu-archive/" + tc.client + "-flatbuffers"
+			daoMod := "github.com/arisu-archive/" + tc.client + "-dao"
+			headSHA := strings.Repeat("f", 40)
+
+			fc := &fakeClient{
+				headSHA: headSHA,
+				goModReqs: map[string]map[string]string{
+					"master:go.mod":     {fbMod: tc.fbTag, daoMod: tc.daoTag},
+					headSHA + ":go.mod": {fbMod: tc.fbTag, daoMod: tc.daoTag},
+				},
+			}
+
+			gotSHA, err := RunAssetsDumper(fc, tc.client, tc.fbTag, tc.daoTag)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if gotSHA != headSHA {
+				t.Fatalf("got sha %q, want %q", gotSHA, headSHA)
+			}
+			if len(fc.dispatches) != 0 || len(fc.prLookups) != 0 || len(fc.mergedPRs) != 0 {
+				t.Fatalf("expected zero writes, got dispatches=%v lookups=%v merges=%v", fc.dispatches, fc.prLookups, fc.mergedPRs)
+			}
+		})
+	}
+}
+
+func TestRunAssetsDumperNegativeControls(t *testing.T) {
+	noSleep(t)
+
+	t.Run("missing or invalid inputs reject before any read or dispatch", func(t *testing.T) {
+		badCases := []struct {
+			name, client, fbTag, daoTag string
+		}{
+			{"missing daoTag", "plana", "v0.20.0", ""},
+			{"missing fbTag", "arona", "", "v1.2.0"},
+			{"non-semver daoTag", "plana", "v0.20.0", "latest"},
+			{"non-semver fbTag", "arona", "0.15.0", "v1.2.0"},
+			{"all region rejected", "all", "v0.20.0", "v1.2.0"},
+			{"empty client", "", "v0.20.0", "v1.2.0"},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				fc := &fakeClient{}
+				if _, err := RunAssetsDumper(fc, tc.client, tc.fbTag, tc.daoTag); err == nil {
+					t.Fatalf("expected error for %s", tc.name)
+				}
+				if len(fc.dispatches) != 0 || len(fc.mergedPRs) != 0 || fc.goModReads != 0 {
+					t.Fatalf("expected zero client activity, got dispatches=%v merges=%v reads=%d", fc.dispatches, fc.mergedPRs, fc.goModReads)
+				}
+			})
+		}
+	})
+
+	t.Run("missing dao module in master go.mod triggers dispatch", func(t *testing.T) {
+		mergeSHA := strings.Repeat("a", 40)
+		fc := &fakeClient{
+			goModReqs: map[string]map[string]string{
+				"master:go.mod": {"github.com/arisu-archive/plana-flatbuffers": "v0.20.0"},
+			},
+			prs: map[string]*PR{},
+		}
+		fc.onDispatch = func(string) (int64, error) {
+			fc.prs["chore/bump-plana-deps-v0.20.0-v1.1.0->master"] = &PR{Number: 80, HeadSHA: strings.Repeat("8", 40)}
+			return 8001, nil
+		}
+		fc.onMerge = func(*PR, []string) (string, error) {
+			fc.goModReqs[mergeSHA+":go.mod"] = map[string]string{
+				"github.com/arisu-archive/plana-flatbuffers": "v0.20.0",
+				"github.com/arisu-archive/plana-dao":         "v1.1.0",
+			}
+			return mergeSHA, nil
+		}
+		got, err := RunAssetsDumper(fc, "plana", "v0.20.0", "v1.1.0")
+		if err != nil || got != mergeSHA || len(fc.dispatches) != 1 {
+			t.Fatalf("got (%q, %v) dispatches=%v, want (%q, nil) dispatches=[bump.yml]", got, err, fc.dispatches, mergeSHA)
+		}
+	})
+
+	t.Run("final SHA missing dao pin fails verification", func(t *testing.T) {
+		mergeSHA := strings.Repeat("a", 40)
+		fc := &fakeClient{
+			goModReqs: map[string]map[string]string{
+				"master:go.mod": {
+					"github.com/arisu-archive/arona-flatbuffers": "v0.14.0",
+					"github.com/arisu-archive/arona-dao":         "v1.0.0",
+				},
+			},
+			prs: map[string]*PR{
+				"chore/bump-arona-deps-v0.15.0-v1.1.0->master": {Number: 81, HeadSHA: strings.Repeat("8", 40)},
+			},
+		}
+		fc.onMerge = func(*PR, []string) (string, error) {
+			fc.goModReqs[mergeSHA+":go.mod"] = map[string]string{
+				"github.com/arisu-archive/arona-flatbuffers": "v0.15.0",
+				"github.com/arisu-archive/arona-dao":         "v1.0.0",
+			}
+			return mergeSHA, nil
+		}
+		if _, err := RunAssetsDumper(fc, "arona", "v0.15.0", "v1.1.0"); err == nil || !strings.Contains(err.Error(), "arona-dao v1.1.0") {
+			t.Fatalf("expected dao pin verification error, got %v", err)
+		}
+	})
+
+	t.Run("final SHA stale flatbuffers pin fails verification", func(t *testing.T) {
+		mergeSHA := strings.Repeat("a", 40)
+		fc := &fakeClient{
+			goModReqs: map[string]map[string]string{
+				"master:go.mod": {
+					"github.com/arisu-archive/plana-flatbuffers": "v0.19.0",
+					"github.com/arisu-archive/plana-dao":         "v1.0.0",
+				},
+			},
+			prs: map[string]*PR{
+				"chore/bump-plana-deps-v0.20.0-v1.1.0->master": {Number: 82, HeadSHA: strings.Repeat("8", 40)},
+			},
+		}
+		fc.onMerge = func(*PR, []string) (string, error) {
+			fc.goModReqs[mergeSHA+":go.mod"] = map[string]string{
+				"github.com/arisu-archive/plana-flatbuffers": "v0.19.0",
+				"github.com/arisu-archive/plana-dao":         "v1.1.0",
+			}
+			return mergeSHA, nil
+		}
+		if _, err := RunAssetsDumper(fc, "plana", "v0.20.0", "v1.1.0"); err == nil || !strings.Contains(err.Error(), "plana-flatbuffers v0.20.0") {
+			t.Fatalf("expected flatbuffers pin verification error, got %v", err)
+		}
+	})
+
+	t.Run("old flatbuffers-only PR branch is ignored", func(t *testing.T) {
+		headSHA := strings.Repeat("b", 40)
+		fc := &fakeClient{
+			headSHA: headSHA,
+			goModReqs: map[string]map[string]string{
+				"master:go.mod": {
+					"github.com/arisu-archive/plana-flatbuffers": "v0.19.0",
+					"github.com/arisu-archive/plana-dao":         "v1.0.0",
+				},
+				headSHA + ":go.mod": {
+					"github.com/arisu-archive/plana-flatbuffers": "v0.19.0",
+					"github.com/arisu-archive/plana-dao":         "v1.0.0",
+				},
+			},
+			prs: map[string]*PR{
+				"chore/bump-plana-flatbuffers-v0.20.0->master": {Number: 83, HeadSHA: strings.Repeat("8", 40)},
+			},
+		}
+		if _, err := RunAssetsDumper(fc, "plana", "v0.20.0", "v1.1.0"); err == nil {
+			t.Fatalf("expected error when only old flatbuffers-only branch exists")
+		}
+		if len(fc.mergedPRs) != 0 {
+			t.Fatalf("must not merge old flatbuffers-only PR, merged=%v", fc.mergedPRs)
+		}
+	})
+
+	t.Run("failed required checks aborts merge", func(t *testing.T) {
+		fc := &fakeClient{
+			goModReqs: map[string]map[string]string{
+				"master:go.mod": {
+					"github.com/arisu-archive/arona-flatbuffers": "v0.14.0",
+					"github.com/arisu-archive/arona-dao":         "v1.0.0",
+				},
+			},
+			prs: map[string]*PR{
+				"chore/bump-arona-deps-v0.15.0-v1.1.0->master": {Number: 84, HeadSHA: strings.Repeat("8", 40)},
+			},
+			onMerge: func(_ *PR, req []string) (string, error) {
+				if !slices.Equal(req, []string{"Run Tests", "Code Quality"}) {
+					t.Errorf("unexpected required checks %v", req)
+				}
+				return "", errors.New(`required check "Code Quality" concluded failure`)
+			},
+		}
+		if _, err := RunAssetsDumper(fc, "arona", "v0.15.0", "v1.1.0"); err == nil || !strings.Contains(err.Error(), "Code Quality") {
+			t.Fatalf("expected Code Quality failure error, got %v", err)
+		}
+	})
+
+	t.Run("orphan branch aborts without merge", func(t *testing.T) {
+		fc := &fakeClient{
+			goModReqs: map[string]map[string]string{
+				"master:go.mod": {
+					"github.com/arisu-archive/plana-flatbuffers": "v0.19.0",
+					"github.com/arisu-archive/plana-dao":         "v1.0.0",
+				},
+			},
+			prErr: map[string]error{
+				"chore/bump-plana-deps-v0.20.0-v1.1.0->master": errors.New("orphan branch chore/bump-plana-deps-v0.20.0-v1.1.0 exists without an open PR"),
+			},
+		}
+		if _, err := RunAssetsDumper(fc, "plana", "v0.20.0", "v1.1.0"); err == nil || !strings.Contains(err.Error(), "orphan branch") {
+			t.Fatalf("expected orphan branch error, got %v", err)
+		}
+		if len(fc.mergedPRs) != 0 {
+			t.Fatalf("expected zero merges, got %v", fc.mergedPRs)
+		}
+	})
+
+	t.Run("master go.mod read error aborts without writes", func(t *testing.T) {
+		fc := &fakeClient{
+			fileErr: map[string]error{"master:go.mod": errors.New("HTTP 503 Service Unavailable")},
+		}
+		if _, err := RunAssetsDumper(fc, "arona", "v0.15.0", "v1.1.0"); err == nil || !strings.Contains(err.Error(), "HTTP 503") {
+			t.Fatalf("expected HTTP 503 error, got %v", err)
+		}
+		if len(fc.dispatches) != 0 || len(fc.mergedPRs) != 0 {
+			t.Fatalf("expected zero writes, got dispatches=%v merges=%v", fc.dispatches, fc.mergedPRs)
+		}
+	})
+}
+
+func TestRunCLIMissingRequiredEnvRejectsBeforeDispatch(t *testing.T) {
+	t.Run("usage lists dao stage", func(t *testing.T) {
+		err := run(nil)
+		if err == nil || !strings.Contains(err.Error(), "<flatbuffers|protos|dao|encoder|go-client|assets-dumper|data>") {
+			t.Fatalf("unexpected usage error: %v", err)
+		}
+	})
+
+	t.Run("dao missing FB_TAG", func(t *testing.T) {
+		t.Setenv("TARGET_REPO", "plana-dao")
+		t.Setenv("CLIENT", "plana")
+		t.Setenv("VER", "1.75.479435")
+		t.Setenv("FB_TAG", "")
+		t.Setenv("BRANCH", "feat/generate-dao-1.75.479435")
+		err := run([]string{"dao"})
+		if err == nil || !strings.Contains(err.Error(), "missing required env FB_TAG") {
+			t.Fatalf("expected missing FB_TAG error, got %v", err)
+		}
+	})
+
+	t.Run("assets-dumper missing DAO_TAG", func(t *testing.T) {
+		t.Setenv("TARGET_REPO", "assets-dumper")
+		t.Setenv("CLIENT", "arona")
+		t.Setenv("FB_TAG", "v0.15.0")
+		t.Setenv("DAO_TAG", "")
+		err := run([]string{"assets-dumper"})
+		if err == nil || !strings.Contains(err.Error(), "missing required env DAO_TAG") {
+			t.Fatalf("expected missing DAO_TAG error, got %v", err)
+		}
+	})
+
+	t.Run("assets-dumper missing FB_TAG", func(t *testing.T) {
+		t.Setenv("TARGET_REPO", "assets-dumper")
+		t.Setenv("CLIENT", "plana")
+		t.Setenv("FB_TAG", "")
+		t.Setenv("DAO_TAG", "v1.1.0")
+		err := run([]string{"assets-dumper"})
+		if err == nil || !strings.Contains(err.Error(), "missing required env FB_TAG") {
+			t.Fatalf("expected missing FB_TAG error, got %v", err)
+		}
+	})
 }
