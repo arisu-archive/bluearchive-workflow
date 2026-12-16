@@ -9,7 +9,24 @@ import (
 	"time"
 )
 
-var resVerRe = regexp.MustCompile(`^[0-9A-Za-z._-]+$`)
+var (
+	apkVerRe = regexp.MustCompile(`^[0-9]+(\.[0-9]+)+$`)
+	resVerRe = regexp.MustCompile(`^[0-9A-Za-z._-]+$`)
+)
+
+func validateClient(client string) error {
+	if client != "arona" && client != "plana" {
+		return fmt.Errorf("invalid client: %q", client)
+	}
+	return nil
+}
+
+func validateSemverTag(name, tag string) error {
+	if !semverTagRe.MatchString(tag) {
+		return fmt.Errorf("invalid %s: %q", name, tag)
+	}
+	return nil
+}
 
 // BumpConfig configures a standard bump-PR -> release-please-PR -> tagged-release stage.
 type BumpConfig struct {
@@ -171,6 +188,40 @@ func RunProtos(c Client, client, ver, fbTag, branch string) (string, error) {
 	})
 }
 
+func RunDAO(c Client, client, ver, fbTag, branch string) (string, error) {
+	if err := validateClient(client); err != nil {
+		return "", err
+	}
+	if !apkVerRe.MatchString(ver) {
+		return "", fmt.Errorf("invalid version: %q", ver)
+	}
+	if err := validateSemverTag("flatbuffers_version", fbTag); err != nil {
+		return "", err
+	}
+	if branch == "" {
+		return "", fmt.Errorf("missing branch")
+	}
+	fbMod := "github.com/arisu-archive/" + client + "-flatbuffers"
+	return RunBumpAndRelease(c, BumpConfig{
+		Workflow:        "generate.yml",
+		Inputs:          map[string]string{"version": ver, "flatbuffers_version": fbTag},
+		Branch:          branch,
+		ReleaseWorkflow: "release-please.yml",
+		RequiredChecks:  []string{"verify"},
+		Matches: func(ref string) (bool, error) {
+			content, found, err := c.RawFile(ref, "version.txt")
+			if err != nil || !found || trimLine(content) != ver {
+				return false, err
+			}
+			reqs, found, err := c.GoModRequires(ref, "go.mod")
+			if err != nil || !found {
+				return false, err
+			}
+			return reqs[fbMod] == fbTag, nil
+		},
+	})
+}
+
 func hasTablegenVersion(content, ver string) bool {
 	for line := range strings.SplitSeq(content, "\n") {
 		fields := strings.Fields(line)
@@ -234,14 +285,24 @@ func RunGoClient(c Client, client, fbTag, protosTag, encTag string) (string, err
 	})
 }
 
-func RunAssetsDumper(c Client, client, fbTag string) (string, error) {
+func RunAssetsDumper(c Client, client, fbTag, daoTag string) (string, error) {
+	if err := validateClient(client); err != nil {
+		return "", err
+	}
+	if err := validateSemverTag("flatbuffers_version", fbTag); err != nil {
+		return "", err
+	}
+	if err := validateSemverTag("dao_version", daoTag); err != nil {
+		return "", err
+	}
 	fbMod := "github.com/arisu-archive/" + client + "-flatbuffers"
+	daoMod := "github.com/arisu-archive/" + client + "-dao"
 	matches := func(ref string) (bool, error) {
 		reqs, found, err := c.GoModRequires(ref, "go.mod")
 		if err != nil || !found {
 			return false, err
 		}
-		return reqs[fbMod] == fbTag, nil
+		return reqs[fbMod] == fbTag && reqs[daoMod] == daoTag, nil
 	}
 
 	ok, err := matches("master")
@@ -253,10 +314,11 @@ func RunAssetsDumper(c Client, client, fbTag string) (string, error) {
 		if _, err := c.Dispatch("bump.yml", map[string]string{
 			"region":              client,
 			"flatbuffers_version": fbTag,
+			"dao_version":         daoTag,
 		}); err != nil {
 			return "", err
 		}
-		pr, err := c.FindPR(fmt.Sprintf("chore/bump-%s-flatbuffers-%s", client, fbTag), "master")
+		pr, err := c.FindPR(fmt.Sprintf("chore/bump-%s-deps-%s-%s", client, fbTag, daoTag), "master")
 		if err != nil {
 			return "", err
 		}
@@ -281,7 +343,7 @@ func RunAssetsDumper(c Client, client, fbTag string) (string, error) {
 		return "", err
 	}
 	if !ok {
-		return "", fmt.Errorf("assets-dumper go.mod at %s does not contain %s-flatbuffers %s", sha, client, fbTag)
+		return "", fmt.Errorf("assets-dumper go.mod at %s does not contain %s-flatbuffers %s and %s-dao %s", sha, client, fbTag, client, daoTag)
 	}
 	return sha, nil
 }
