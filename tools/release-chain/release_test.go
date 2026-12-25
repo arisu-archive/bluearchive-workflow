@@ -1269,6 +1269,28 @@ func TestRunAssetsDumperNegativeControls(t *testing.T) {
 	})
 }
 
+func TestResumeDataLeavesReleasedVersionAlone(t *testing.T) {
+	const ver = "1.76.488433"
+	for name, tc := range map[string]struct {
+		released   string
+		dispatched int
+	}{
+		"not out yet": {"1.75.479435-r98_a", 1},
+		"already out": {ver + "-r99_b", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fc := &fakeClient{
+				files:       map[string]string{"master:key-tools/plana.txt": "v1.5.7", "master:japan.txt": tc.released},
+				downloadErr: errors.New("stop after dispatch"),
+			}
+			err := ResumeData(fc, "plana", "japan", ver, "v1.5.7", strings.Repeat("d", 40), t.TempDir())
+			if len(fc.dispatches) != tc.dispatched || (err != nil) != (tc.dispatched == 1) {
+				t.Fatalf("dispatches = %v, error = %v, want %d dispatched", fc.dispatches, err, tc.dispatched)
+			}
+		})
+	}
+}
+
 func TestRunCLIMissingRequiredEnvRejectsBeforeDispatch(t *testing.T) {
 	t.Run("usage lists dao stage", func(t *testing.T) {
 		err := run(nil)

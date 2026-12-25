@@ -42,6 +42,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       skip: ${{ steps.inspect-apk.outputs.skip }}
+      published: ${{ steps.inspect-apk.outputs.published }}
       version: ${{ steps.inspect-apk.outputs.version }}
     steps:
       - name: Checkout repository
@@ -116,9 +117,11 @@ jobs:
 
   release-chain:
     needs: inspect-apk
-    if: needs.inspect-apk.outputs.skip == 'false' && inputs.skip_chain != true
+    # Every stage reuses what is done, so each run goes on where the last one stopped.
+    if: (needs.inspect-apk.outputs.skip == 'false' || needs.inspect-apk.outputs.published == 'true') && inputs.skip_chain != true
     uses: ./.github/workflows/release-chain.yml
     with:
       package: ${{ inputs.package_name || 'com.YostarJP.BlueArchive' }}
       game_version: ${{ needs.inspect-apk.outputs.version }}
+      resume: ${{ needs.inspect-apk.outputs.published == 'true' }}
     secrets: inherit

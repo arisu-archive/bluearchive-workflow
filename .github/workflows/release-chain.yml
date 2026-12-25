@@ -5,6 +5,7 @@ on:
     inputs:
       package: { type: string, required: true }
       game_version: { type: string, required: true }
+      resume: { type: boolean, default: false }
   workflow_dispatch:
     inputs:
       package: { type: choice, required: true, options: [com.nexon.bluearchive, com.YostarJP.BlueArchive] }
@@ -150,4 +151,5 @@ jobs:
       VER: ${{ needs.plan.outputs.game_version }}
       GO_TAG: ${{ needs.go-client.outputs.tag }}
       AD_SHA: ${{ needs.assets-dumper.outputs.sha }}
+      RESUME: ${{ inputs.resume }}
     steps: *run-stage
