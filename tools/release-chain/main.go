@@ -110,7 +110,11 @@ func run(args []string) error {
 		if env.err != nil {
 			return env.err
 		}
-		return RunData(NewGHClient(repo), client, region, ver, goTag, adSHA, os.Getenv("RUNNER_TEMP"))
+		runData := RunData
+		if os.Getenv("RESUME") == "true" {
+			runData = ResumeData
+		}
+		return runData(NewGHClient(repo), client, region, ver, goTag, adSHA, os.Getenv("RUNNER_TEMP"))
 
 	default:
 		return fmt.Errorf("unknown stage %q", stage)

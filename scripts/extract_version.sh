@@ -20,6 +20,11 @@ if [[ "$force_update" = "true" ]]; then
     exit 0
 fi
 
+IFS=', ' read -ra blacklisted <<< "$BLACKLISTED_VERSIONS"
+for version in ${blacklisted[@]+"${blacklisted[@]}"}; do
+    [[ "$latest_version" != "$version" ]] || skip "Latest version $latest_version is blacklisted. Skipping..."
+done
+
 tmp_file=$(mktemp)
 trap 'rm -f "$tmp_file"' EXIT
 http_code=$(curl -sS --retry 3 -o "$tmp_file" -w '%{http_code}' "https://ba.pokeguy.dev/$package_name/version.txt") || die "Failed to fetch current version for $package_name"
@@ -27,13 +32,13 @@ if [[ "$http_code" = "200" ]]; then
     current_version=$(<"$tmp_file")
     current_version=${current_version%$'\r'}
     [[ "$current_version" =~ $version_re ]] || die "Invalid current version: ${current_version:-<empty>}"
-    [[ "$current_version" != "$latest_version" ]] || skip "No update needed. Skipping..."
+    if [[ "$current_version" = "$latest_version" ]]; then
+        # The files are up, so the release chain can go on with what is not done yet.
+        echo "published=true" >> "$GITHUB_OUTPUT"
+        skip "No update needed. Skipping..."
+    fi
 elif [[ "$http_code" != "404" ]]; then
     die "Failed to fetch current version (HTTP $http_code)"
 fi
 
-IFS=', ' read -ra blacklisted <<< "$BLACKLISTED_VERSIONS"
-for version in ${blacklisted[@]+"${blacklisted[@]}"}; do
-    [[ "$latest_version" != "$version" ]] || skip "Latest version $latest_version is blacklisted. Skipping..."
-done
 echo "skip=false" >> "$GITHUB_OUTPUT"

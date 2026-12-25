@@ -26,6 +26,9 @@ outputs:
   skip:
     description: Whether to skip the APK inspection
     value: ${{ steps.get-version.outputs.skip }}
+  published:
+    description: Whether the files of this version were already uploaded by an earlier run
+    value: ${{ steps.get-version.outputs.published }}
   version:
     description: The version of the APK
     value: ${{ steps.get-version.outputs.version }}

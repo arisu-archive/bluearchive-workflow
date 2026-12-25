@@ -348,7 +348,21 @@ func RunAssetsDumper(c Client, client, fbTag, daoTag string) (string, error) {
 	return sha, nil
 }
 
-func RunData(c Client, client, region, ver, goTag, adSHA, tempDir string) error {
+// ResumeData finishes a game version whose data is not out yet. Once it is out, newer patches are
+// left to the data repository's own schedule.
+func ResumeData(c Client, client, region, ver, goTag, adSHA, tempDir string) error {
+	content, found, err := c.RawFile("master", region+".txt")
+	if err != nil {
+		return err
+	}
+	if found && strings.HasPrefix(trimLine(content), ver+"-") {
+		fmt.Printf("Data for %s is already out as %s.\n", ver, trimLine(content))
+		return pinKeyTool(c, client, goTag)
+	}
+	return RunData(c, client, region, ver, goTag, adSHA, tempDir)
+}
+
+func pinKeyTool(c Client, client, goTag string) error {
 	ktPath := fmt.Sprintf("key-tools/%s.txt", client)
 	content, found, err := c.RawFile("master", ktPath)
 	if err != nil {
@@ -380,6 +394,13 @@ func RunData(c Client, client, region, ver, goTag, adSHA, tempDir string) error 
 		if !found || trimLine(content) != goTag {
 			return fmt.Errorf("master:%s is %q, expected %q", ktPath, trimLine(content), goTag)
 		}
+	}
+	return nil
+}
+
+func RunData(c Client, client, region, ver, goTag, adSHA, tempDir string) error {
+	if err := pinKeyTool(c, client, goTag); err != nil {
+		return err
 	}
 
 	runID, err := c.Dispatch(region+".yml", map[string]string{
@@ -441,7 +462,7 @@ func RunData(c Client, client, region, ver, goTag, adSHA, tempDir string) error 
 	}
 
 	verPath := region + ".txt"
-	content, found, err = c.RawFile("master", verPath)
+	content, found, err := c.RawFile("master", verPath)
 	if err != nil {
 		return err
 	}
