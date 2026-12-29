@@ -1,0 +1,160 @@
+name: Test Scripts
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'requirements.txt'
+      - '.github/workflows/japan.yml'
+      - '.github/workflows/global.yml'
+      - '.github/workflows/test-scripts.yml'
+  workflow_dispatch:
+    inputs:
+      jp_version:
+        type: string
+        required: false
+        default: "1.76.488433"
+        description: "Published Japan version to verify (leave empty to skip)"
+      global_version:
+        type: string
+        required: false
+        default: "1.96.484093"
+        description: "Published Global version to verify (leave empty to skip)"
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Offline unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Check toolchain and install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang --version
+          if ! command -v rg >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y ripgrep
+          fi
+          pip install -r requirements.txt
+      - name: Run shell syntax check and Python unit tests
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          bash -n scripts/decompile.sh
+          python -B -m unittest discover -s scripts/tests -p 'test_*.py' -v
+
+  live-verify:
+    name: Live binary verify (${{ matrix.region }})
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - region: japan
+            package: com.YostarJP.BlueArchive
+          - region: global
+            package: com.nexon.bluearchive
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Check toolchain and install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang --version
+          pip install -r requirements.txt
+      - name: Verify published binary end-to-end (read-only, no S3 writes)
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          REGION: ${{ matrix.region }}
+          PACKAGE: ${{ matrix.package }}
+          JP_VERSION: ${{ inputs.jp_version }}
+          GLOBAL_VERSION: ${{ inputs.global_version }}
+        run: |
+          set -euo pipefail
+          if [[ "$REGION" == "japan" ]]; then
+            VERSION="$JP_VERSION"
+          else
+            VERSION="$GLOBAL_VERSION"
+          fi
+          if [[ -z "$VERSION" ]]; then
+            echo "Empty version for $REGION; skipping."
+            exit 0
+          fi
+          version_re='^[0-9]+(\.[0-9]+)+$'
+          if [[ ! "$VERSION" =~ $version_re ]]; then
+            echo "::error::Invalid version format: $VERSION"
+            exit 1
+          fi
+
+          run_timed() {
+            if [[ -x /usr/bin/time ]]; then
+              /usr/bin/time -v "$@"
+            else
+              time "$@"
+            fi
+          }
+
+          base_url="https://ba.pokeguy.dev/${PACKAGE}/${VERSION}"
+          workdir=$(mktemp -d)
+          trap 'rm -rf "$workdir"' EXIT
+
+          echo "Downloading published artifacts from ${base_url}..."
+          curl -fsSL --retry 3 -o "${workdir}/libil2cpp.so" "${base_url}/libil2cpp.so"
+          curl -fsSL --retry 3 -o "${workdir}/global-metadata.dat" "${base_url}/global-metadata.dat"
+          curl -fsSL --retry 3 -o "${workdir}/decompiled.zip" "${base_url}/decompiled.zip"
+          unzip -q "${workdir}/decompiled.zip" -d "${workdir}"
+
+          echo "Running first wire_order pass..."
+          run_timed python -B ./scripts/wire_order \
+            --binary "${workdir}/libil2cpp.so" \
+            --metadata "${workdir}/global-metadata.dat" \
+            --cs "${workdir}/DiffableCs" \
+            --report "${workdir}/wire-order.json"
+
+          cp -a "${workdir}/DiffableCs" "${workdir}/DiffableCs.after-first"
+
+          echo "Running second wire_order pass to verify idempotency..."
+          run_timed python -B ./scripts/wire_order \
+            --binary "${workdir}/libil2cpp.so" \
+            --metadata "${workdir}/global-metadata.dat" \
+            --cs "${workdir}/DiffableCs" \
+            --report "${workdir}/wire-order-rerun.json"
+
+          diff -ru "${workdir}/DiffableCs.after-first" "${workdir}/DiffableCs"
+
+          python -B - "${workdir}/wire-order.json" "${workdir}/wire-order-rerun.json" <<'PY'
+          import json
+          import sys
+
+          first = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          second = json.loads(open(sys.argv[2], encoding="utf-8").read())
+          print("First pass summary:", json.dumps(first["summary"]))
+          print("Second pass summary:", json.dumps(second["summary"]))
+          assert first["schema"] == 1, first
+          assert first["summary"]["failed"] == 0, first.get("errors")
+          assert first["summary"]["verified"] > 0, first["summary"]
+          assert second["summary"]["failed"] == 0, second.get("errors")
+          assert second["summary"]["moved"] == 0, second["summary"]
+          assert second["summary"]["verified"] == first["summary"]["verified"], (
+              first["summary"],
+              second["summary"],
+          )
+          PY

@@ -111,6 +111,7 @@ jobs:
           aws s3 cp ./global-metadata.dat s3://bluearchive/${{ env.PACKAGE_NAME }}/${{ steps.inspect-apk.outputs.version }}/global-metadata.dat
           aws s3 cp ./offset.txt s3://bluearchive/${{ env.PACKAGE_NAME }}/${{ steps.inspect-apk.outputs.version }}/offset.txt
           aws s3 cp ./decompiled.zip s3://bluearchive/${{ env.PACKAGE_NAME }}/${{ steps.inspect-apk.outputs.version }}/decompiled.zip
+          aws s3 cp ./wire-order.json s3://bluearchive/${{ env.PACKAGE_NAME }}/${{ steps.inspect-apk.outputs.version }}/wire-order.json
           aws s3 cp ./GameMainConfig.json s3://bluearchive/${{ env.PACKAGE_NAME }}/${{ steps.inspect-apk.outputs.version }}/GameMainConfig.json
           aws s3 cp ./key.pem s3://bluearchive/${{ env.PACKAGE_NAME }}/${{ steps.inspect-apk.outputs.version }}/key.pem
           aws s3 cp ./version.txt s3://bluearchive/${{ env.PACKAGE_NAME }}/version.txt
