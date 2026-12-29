@@ -13,104 +13,140 @@ import (
 )
 
 type dispatchCall struct {
-	workflow string
-	inputs   map[string]string
+	workflowID int64
+	stage      string
+	inputs     map[string]string
+}
+
+type downloadCall struct {
+	runID int64
+	name  string
 }
 
 type fakeClient struct {
-	files        map[string]string // "ref:path" -> content
-	fileErr      map[string]error  // "ref:path" -> error
-	goModReqs    map[string]map[string]string
-	latestTag    string
-	prs          map[string]*PR // "branch->base" -> PR
-	prErr        map[string]error
-	releasePR    *PR
-	releaseTrees map[string]string
-	branchTrees  map[string]string
-	headSHA      string
-	artifactVer  string
-	downloadErr  error
-
-	dispatches    []string
+	catalog       *WorkflowCatalog
+	catalogErr    error
+	files         map[string]string // "ref:path" -> content
+	latestTag     string
+	latestTagErr  error
+	prs           map[string]*PR    // "branch->base" -> open PR
+	mergedPRsMap  map[string]string // "branch->base" -> merge SHA
+	includedMap   map[string]bool   // "base...head" -> included
+	releasePR     *PR
+	releaseTrees  map[string]string
+	branchTrees   map[string]string
+	headSHA       string
+	artifactVer   string
+	downloadErr   error
 	dispatchCalls []dispatchCall
-	prLookups     []string
-	mergedPRs     []int
-	mergeChecks   [][]string
+	downloadCalls []downloadCall
+	mergedPRNums  []int
 	watchedPush   []string
-	goModReads    int
-	onDispatch    func(wf string) (int64, error)
-	onMerge       func(pr *PR, req []string) (string, error)
-	onVerifyTag   func(mergeSHA string) (string, error)
+	onDispatch    func(workflowID int64, stage string, inputs map[string]string) (int64, error)
+	onMergeCode   func(pr *PR, stage string, expected []DiscoveredWorkflow) (string, error)
+	onMergeData   func(pr *PR, stage string) (string, error)
+	onFindTag     func(mergeSHA string) (string, error)
+	onWaitPush    func(wf DiscoveredWorkflow, stage, sha string, required bool) error
+}
+
+func (f *fakeClient) effectiveHeadSHA() string {
+	if f.headSHA != "" {
+		return f.headSHA
+	}
+	return strings.Repeat("b", 40)
 }
 
 func (f *fakeClient) RawFile(ref, path string) (string, bool, error) {
-	key := ref + ":" + path
-	if err := f.fileErr[key]; err != nil {
-		return "", false, err
+	if v, ok := f.files[ref+":"+path]; ok {
+		return v, true, nil
 	}
-	v, ok := f.files[key]
-	return v, ok, nil
+	if ref == f.effectiveHeadSHA() {
+		if v, ok := f.files["master:"+path]; ok {
+			return v, true, nil
+		}
+	}
+	return "", false, nil
 }
 
-func (f *fakeClient) GoModRequires(ref, path string) (map[string]string, bool, error) {
-	f.goModReads++
-	key := ref + ":" + path
-	if err := f.fileErr[key]; err != nil {
-		return nil, false, err
+func (f *fakeClient) LoadWorkflowCatalog() (*WorkflowCatalog, error) {
+	if f.catalogErr != nil {
+		return nil, f.catalogErr
 	}
-	reqs, ok := f.goModReqs[key]
-	return reqs, ok, nil
+	if f.catalog != nil {
+		return f.catalog, nil
+	}
+	return nil, errors.New("fakeClient missing catalog")
 }
 
-func (f *fakeClient) Dispatch(workflow string, inputs map[string]string) (int64, error) {
-	f.dispatches = append(f.dispatches, workflow)
+func (f *fakeClient) Dispatch(workflowID int64, stage string, inputs map[string]string) (int64, error) {
 	f.dispatchCalls = append(f.dispatchCalls, dispatchCall{
-		workflow: workflow,
-		inputs:   maps.Clone(inputs),
+		workflowID: workflowID,
+		stage:      stage,
+		inputs:     maps.Clone(inputs),
 	})
 	if f.onDispatch != nil {
-		return f.onDispatch(workflow)
+		return f.onDispatch(workflowID, stage, inputs)
 	}
 	return 1001, nil
 }
 
-func (f *fakeClient) WaitPushWorkflow(wf, sha string, required bool) error {
-	f.watchedPush = append(f.watchedPush, fmt.Sprintf("%s@%s:%v", wf, sha, required))
+func (f *fakeClient) WaitPushWorkflow(wf DiscoveredWorkflow, stage, sha string, required bool) error {
+	f.watchedPush = append(f.watchedPush, fmt.Sprintf("%d@%s:%v", wf.ID, sha, required))
+	if f.onWaitPush != nil {
+		return f.onWaitPush(wf, stage, sha, required)
+	}
 	return nil
 }
 
 func (f *fakeClient) FindPR(branch, base string) (*PR, error) {
-	key := branch + "->" + base
-	f.prLookups = append(f.prLookups, key)
-	if err := f.prErr[key]; err != nil {
-		return nil, err
-	}
-	return f.prs[key], nil
+	return f.prs[branch+"->"+base], nil
 }
 
-func (f *fakeClient) FindReleasePR() (*PR, error) { return f.releasePR, nil }
+func (f *fakeClient) FindMergedPR(branch, base string) (string, bool, error) {
+	sha, ok := f.mergedPRsMap[branch+"->"+base]
+	return sha, ok, nil
+}
 
-func (f *fakeClient) MergePR(pr *PR, req []string) (string, error) {
-	f.mergedPRs = append(f.mergedPRs, pr.Number)
-	f.mergeChecks = append(f.mergeChecks, slices.Clone(req))
-	if f.onMerge != nil {
-		return f.onMerge(pr, req)
+func (f *fakeClient) FindReleasePR() (*PR, error) {
+	return f.releasePR, nil
+}
+
+func (f *fakeClient) MergeCodePR(pr *PR, stage string, expected []DiscoveredWorkflow) (string, error) {
+	f.mergedPRNums = append(f.mergedPRNums, pr.Number)
+	if f.onMergeCode != nil {
+		return f.onMergeCode(pr, stage, expected)
 	}
 	return strings.Repeat("a", 40), nil
 }
 
+func (f *fakeClient) MergeDataPR(pr *PR, stage string) (string, error) {
+	f.mergedPRNums = append(f.mergedPRNums, pr.Number)
+	if f.onMergeData != nil {
+		return f.onMergeData(pr, stage)
+	}
+	return strings.Repeat("c", 40), nil
+}
+
 func (f *fakeClient) LatestReleaseTag() (string, bool, error) {
+	if f.latestTagErr != nil {
+		return "", false, f.latestTagErr
+	}
 	return f.latestTag, f.latestTag != "", nil
 }
 
-func (f *fakeClient) VerifyReleaseForMerge(mergeSHA string) (string, error) {
-	if f.onVerifyTag != nil {
-		return f.onVerifyTag(mergeSHA)
+func (f *fakeClient) IsCommitIncluded(baseRef, headSHA string) (bool, error) {
+	return f.includedMap[baseRef+"..."+headSHA], nil
+}
+
+func (f *fakeClient) FindReleaseTagForCommit(mergeSHA string) (string, error) {
+	if f.onFindTag != nil {
+		return f.onFindTag(mergeSHA)
 	}
 	return "v1.2.0", nil
 }
 
-func (f *fakeClient) DownloadArtifact(_ int64, _ string, destDir string) error {
+func (f *fakeClient) DownloadArtifact(runID int64, name, destDir string) error {
+	f.downloadCalls = append(f.downloadCalls, downloadCall{runID: runID, name: name})
 	if f.downloadErr != nil {
 		return f.downloadErr
 	}
@@ -132,10 +168,23 @@ func (f *fakeClient) BranchTreeSHA(branch string) (string, error) {
 }
 
 func (f *fakeClient) HeadSHA(string) (string, error) {
-	if f.headSHA != "" {
-		return f.headSHA, nil
+	return f.effectiveHeadSHA(), nil
+}
+
+func catalogForFixture(t *testing.T, repoSuffix string, renamed bool) *WorkflowCatalog {
+	t.Helper()
+	wantRepo := "arisu-archive/" + repoSuffix
+	for _, fx := range makeAllRepoFixtures(renamed) {
+		if fx.repo == wantRepo {
+			cat, err := BuildWorkflowCatalog(fx.repo, strings.Repeat("f", 40), fx.files, fx.actions)
+			if err != nil {
+				t.Fatalf("build catalog %s: %v", wantRepo, err)
+			}
+			return cat
+		}
 	}
-	return strings.Repeat("b", 40), nil
+	t.Fatalf("fixture not found for %s", wantRepo)
+	return nil
 }
 
 func noSleep(t *testing.T) {
@@ -145,120 +194,841 @@ func noSleep(t *testing.T) {
 	t.Cleanup(func() { sleep = orig })
 }
 
-func TestReuseMatchingLatestReleaseWithoutWrites(t *testing.T) {
-	noSleep(t)
-	fc := &fakeClient{
-		latestTag: "v1.6.2",
-		goModReqs: map[string]map[string]string{
-			"v1.6.2:go.mod": {
-				"github.com/arisu-archive/arona-flatbuffers":      "v0.14.0",
-				"github.com/arisu-archive/arona-protos":           "v1.11.0",
-				"github.com/arisu-archive/protocol-encoder-go/v2": "v2.7.0",
-			},
-		},
-		// An unrelated pending release PR must NOT be touched when latest already matches.
-		releasePR: &PR{Number: 99, HeadSHA: strings.Repeat("9", 40)},
-	}
+func injectGH(t *testing.T, fn func(args ...string) (string, string, error)) {
+	t.Helper()
+	orig := runGH
+	runGH = fn
+	t.Cleanup(func() { runGH = orig })
+}
 
-	tag, err := RunGoClient(fc, "arona", "v0.14.0", "v1.11.0", "v2.7.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+func setPollBounds(t *testing.T, waitPolls, runPolls int) {
+	t.Helper()
+	origWait, origRun := waitChecksMaxPoll, watchRunMaxPolls
+	waitChecksMaxPoll = waitPolls
+	watchRunMaxPolls = runPolls
+	t.Cleanup(func() {
+		waitChecksMaxPoll = origWait
+		watchRunMaxPolls = origRun
+	})
+}
+
+func makeWorkflowAPIRouter(fx repoWorkflowFixture, masterSHA string) func(ep string) (string, bool) {
+	var dirEntries []string
+	fileByPath := map[string]string{}
+	for _, f := range fx.files {
+		name := filepath.Base(f.Path)
+		dirEntries = append(dirEntries, fmt.Sprintf(`{"type":"file","name":%q,"path":%q}`, name, f.Path))
+		fileByPath[f.Path] = f.Content
 	}
-	if tag != "v1.6.2" {
-		t.Fatalf("got tag %q, want v1.6.2", tag)
+	dirJSON := "[" + strings.Join(dirEntries, ",") + "]"
+
+	var wfEntries []string
+	for _, aw := range fx.actions {
+		wfEntries = append(wfEntries, fmt.Sprintf(`{"id":%d,"name":%q,"path":%q,"state":%q}`, aw.ID, aw.Name, aw.Path, aw.State))
 	}
-	if len(fc.dispatches) != 0 || len(fc.mergedPRs) != 0 {
-		t.Fatalf("expected zero writes, got dispatches=%v merges=%v", fc.dispatches, fc.mergedPRs)
-	}
-	if fc.goModReads != 1 {
-		t.Fatalf("expected single go.mod read for go-client, got %d", fc.goModReads)
+	wfJSON := `{"workflows":[` + strings.Join(wfEntries, ",") + `]}`
+
+	return func(ep string) (string, bool) {
+		if ep == fmt.Sprintf("repos/%s/contents/.github/workflows?ref=%s", fx.repo, masterSHA) {
+			return dirJSON, true
+		}
+		if ep == fmt.Sprintf("repos/%s/actions/workflows?per_page=100", fx.repo) {
+			return wfJSON, true
+		}
+		prefix := fmt.Sprintf("repos/%s/contents/", fx.repo)
+		suffix := "?ref=" + masterSHA
+		if strings.HasPrefix(ep, prefix) && strings.HasSuffix(ep, suffix) {
+			rel := strings.TrimSuffix(strings.TrimPrefix(ep, prefix), suffix)
+			if content, ok := fileByPath[rel]; ok {
+				return content, true
+			}
+		}
+		return "", false
 	}
 }
 
-func TestReadErrorOnLatestReleaseAbortsWithoutWrites(t *testing.T) {
-	noSleep(t)
-	fc := &fakeClient{
-		latestTag: "v0.14.0",
-		fileErr:   map[string]error{"v0.14.0:version.txt": errors.New("HTTP 503 Service Unavailable")},
-		releasePR: &PR{Number: 42, HeadSHA: strings.Repeat("4", 40)},
+func apiEndpointFromArgs(args []string) string {
+	for i := 1; i < len(args); i++ {
+		if args[i] == "-X" || args[i] == "-H" || args[i] == "-f" || args[i] == "-F" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(args[i], "-") {
+			continue
+		}
+		return args[i]
 	}
-
-	_, err := RunFlatbuffers(fc, "1.87.419352", "chore/generate-schema-1.87.419352")
-	if err == nil || !strings.Contains(err.Error(), "HTTP 503") {
-		t.Fatalf("expected HTTP 503 error, got %v", err)
-	}
-	if len(fc.dispatches) != 0 || len(fc.mergedPRs) != 0 {
-		t.Fatalf("must not write on read error, got dispatches=%v merges=%v", fc.dispatches, fc.mergedPRs)
-	}
+	return ""
 }
 
-func TestWaitChecksCancelledFailsAndIgnoresNonRequired(t *testing.T) {
-	noSleep(t)
-	page1 := `{"check_runs":[
-		{"id":10,"name":"verify","status":"completed","conclusion":"failure"},
-		{"id":11,"name":"verify","status":"completed","conclusion":"success"},
-		{"id":12,"name":"codecov/patch","status":"completed","conclusion":"failure"}
-	]}`
-	page2 := `{"check_runs":[
-		{"id":13,"name":"test (3.10)","status":"completed","conclusion":"cancelled"},
-		{"id":14,"name":"test (3.14)","status":"in_progress","conclusion":""}
-	]}`
-
-	gh := &GHClient{
-		Repo: "arisu-archive/arona-flatbuffers",
-		runGH: func(args ...string) (string, string, error) {
-			return page1 + "\n" + page2, "", nil
-		},
+func fieldParams(args []string) map[string]string {
+	params := map[string]string{}
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-f" || args[i] == "-F" {
+			if k, v, ok := strings.Cut(args[i+1], "="); ok {
+				params[k] = v
+			}
+			i++
+		}
 	}
-
-	// Non-required codecov/patch failure is ignored; latest verify (id=11) passed.
-	if err := gh.WaitChecks(strings.Repeat("1", 40), []string{"verify"}); err != nil {
-		t.Fatalf("expected verify to pass, got %v", err)
-	}
-	// Cancelled required check fails immediately even while another check is still in_progress.
-	err := gh.WaitChecks(strings.Repeat("1", 40), []string{"verify", "test (3.10)", "test (3.14)"})
-	if err == nil || !strings.Contains(err.Error(), "cancelled") {
-		t.Fatalf("expected cancelled check error, got %v", err)
-	}
+	return params
 }
 
-func TestOrphanBranchStopsStage(t *testing.T) {
+func TestAssetsDumperDispatch(t *testing.T) {
 	noSleep(t)
-	fc := &fakeClient{
-		latestTag: "v0.13.0",
-		files: map[string]string{
-			"v0.13.0:version.txt": "1.86.0",
-			"master:version.txt":  "1.86.0",
-		},
-		prErr: map[string]error{
-			"chore/generate-schema-1.87.0->master": errors.New("orphan branch chore/generate-schema-1.87.0 exists without an open PR"),
-		},
-	}
-
-	_, err := RunFlatbuffers(fc, "1.87.0", "chore/generate-schema-1.87.0")
-	if err == nil || !strings.Contains(err.Error(), "orphan branch") {
-		t.Fatalf("expected orphan branch error, got %v", err)
-	}
-	if len(fc.mergedPRs) != 0 {
-		t.Fatalf("expected no merges after orphan branch error, got %v", fc.mergedPRs)
-	}
-}
-
-func TestRunDataTreeCheckAndValidation(t *testing.T) {
-	noSleep(t)
+	setPollBounds(t, 3, 5)
 	const (
-		ver      = "1.87.419352"
-		resVer   = "1.87.419352-r123"
-		sameTree = "1111111111111111111111111111111111111111"
-		diffTree = "2222222222222222222222222222222222222222"
+		beforeSHA = "2e7fe786d0afc162baa3d3b28c7b6c68f07fe906"
+		afterSHA  = "3e7fe786d0afc162baa3d3b28c7b6c68f07fe907"
+		prHeadSHA = "1111111111111111111111111111111111111111"
+		mergeSHA  = "2222222222222222222222222222222222222222"
 	)
 
-	t.Run("assets already merged with matching tree merges version PR", func(t *testing.T) {
-		fc := &fakeClient{
-			files: map[string]string{
-				"master:key-tools/arona.txt": "v1.6.2\n",
-				"master:global.txt":          "1.86.0-r100\n",
+	// Renamed assets-dumper fixture places the zero-input release-please workflow before bump.
+	adFx := makeAllRepoFixtures(true)[9]
+	bumpID := adFx.dispatches[0].wantID
+	ciID := adFx.wantPRIDs[0]
+
+	t.Run("opens PR with reversed empty workflows and outputs merge sha without old inputs", func(t *testing.T) {
+		router := makeWorkflowAPIRouter(adFx, beforeSHA)
+		var dispatches [][]string
+		var merges [][]string
+		injectGH(t, func(args ...string) (string, string, error) {
+			ep := apiEndpointFromArgs(args)
+			if body, ok := router(ep); ok {
+				return body, "", nil
+			}
+			switch {
+			case ep == "repos/arisu-archive/assets-dumper/commits/master":
+				return fmt.Sprintf(`{"sha":%q}`, beforeSHA), "", nil
+			case strings.HasSuffix(ep, "/dispatches"):
+				dispatches = append(dispatches, slices.Clone(args))
+				return `{"workflow_run_id":7001}`, "", nil
+			case ep == "repos/arisu-archive/assets-dumper/actions/runs/7001":
+				return `{"id":7001,"status":"completed","conclusion":"success","html_url":"https://github.com/arisu-archive/assets-dumper/actions/runs/7001"}`, "", nil
+			case ep == "repos/arisu-archive/assets-dumper/pulls?state=open&base=master&head=arisu-archive%3Achore%2Fbump-flatbuffers&per_page=100":
+				return fmt.Sprintf(`[{"number":105,"state":"open","draft":false,"head":{"ref":"chore/bump-flatbuffers","sha":%q,"repo":{"full_name":"arisu-archive/assets-dumper"}},"base":{"ref":"master","repo":{"full_name":"arisu-archive/assets-dumper"}}}]`, prHeadSHA), "", nil
+			case ep == "repos/arisu-archive/assets-dumper/actions/runs?event=pull_request&head_sha="+prHeadSHA+"&per_page=100":
+				return fmt.Sprintf(`{"workflow_runs":[{"id":7002,"workflow_id":%d,"event":"pull_request","status":"completed","conclusion":"success","run_number":1,"run_attempt":1,"head_branch":"chore/bump-flatbuffers","head_sha":%q,"head_repository":{"full_name":"arisu-archive/assets-dumper"},"pull_requests":[{"number":105,"head":{"ref":"chore/bump-flatbuffers","sha":%q},"base":{"ref":"master"}}]}]}`, ciID, prHeadSHA, prHeadSHA), "", nil
+			case ep == "repos/arisu-archive/assets-dumper/pulls/105/merge":
+				merges = append(merges, slices.Clone(args))
+				return fmt.Sprintf(`{"merged":true,"sha":%q}`, mergeSHA), "", nil
+			default:
+				return "", fmt.Sprintf("unexpected gh call: %v", args), errors.New("exit 1")
+			}
+		})
+
+		outFile := filepath.Join(t.TempDir(), "github_output")
+		t.Setenv("TARGET_REPO", "assets-dumper")
+		t.Setenv("CLIENT", "")
+		t.Setenv("FB_TAG", "")
+		t.Setenv("DAO_TAG", "")
+		t.Setenv("GITHUB_OUTPUT", outFile)
+
+		if err := run([]string{"assets-dumper"}); err != nil {
+			t.Fatalf("run(assets-dumper) failed: %v", err)
+		}
+		if len(dispatches) != 1 {
+			t.Fatalf("expected 1 dispatch, got %d: %v", len(dispatches), dispatches)
+		}
+		dJoined := strings.Join(dispatches[0], " ")
+		if !strings.Contains(dJoined, fmt.Sprintf("/workflows/%d/dispatches", bumpID)) {
+			t.Fatalf("dispatched wrong workflow: %v", dispatches[0])
+		}
+		if strings.Contains(dJoined, "inputs[") {
+			t.Fatalf("must not pass inputs to assets-dumper dispatch: %v", dispatches[0])
+		}
+		if len(merges) != 1 {
+			t.Fatalf("expected 1 merge, got %v", merges)
+		}
+		mParams := fieldParams(merges[0])
+		if mParams["sha"] != prHeadSHA || mParams["merge_method"] != "squash" {
+			t.Fatalf("merge params = %v, want sha=%s merge_method=squash", mParams, prHeadSHA)
+		}
+		gotOut, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(string(gotOut)) != "sha="+mergeSHA {
+			t.Fatalf("GITHUB_OUTPUT = %q, want %q", strings.TrimSpace(string(gotOut)), "sha="+mergeSHA)
+		}
+	})
+
+	t.Run("no changes returns post-dispatch master sha without checking go.mod or failing on leftover branch", func(t *testing.T) {
+		router := makeWorkflowAPIRouter(adFx, beforeSHA)
+		dispatched := false
+		var merges int
+		injectGH(t, func(args ...string) (string, string, error) {
+			ep := apiEndpointFromArgs(args)
+			if body, ok := router(ep); ok {
+				return body, "", nil
+			}
+			switch {
+			case ep == "repos/arisu-archive/assets-dumper/commits/master":
+				if dispatched {
+					return fmt.Sprintf(`{"sha":%q}`, afterSHA), "", nil
+				}
+				return fmt.Sprintf(`{"sha":%q}`, beforeSHA), "", nil
+			case strings.HasSuffix(ep, "/dispatches"):
+				if strings.Contains(strings.Join(args, " "), "inputs[") {
+					return "", "unexpected inputs", errors.New("exit 1")
+				}
+				dispatched = true
+				return `{"workflow_run_id":7010}`, "", nil
+			case ep == "repos/arisu-archive/assets-dumper/actions/runs/7010":
+				return `{"id":7010,"status":"completed","conclusion":"success"}`, "", nil
+			case ep == "repos/arisu-archive/assets-dumper/pulls?state=open&base=master&head=arisu-archive%3Achore%2Fbump-flatbuffers&per_page=100":
+				return `[]`, "", nil
+			case strings.HasSuffix(ep, "/merge"):
+				merges++
+				return "", "should not merge", errors.New("exit 1")
+			default:
+				return "", fmt.Sprintf("unexpected gh call: %v", args), errors.New("exit 1")
+			}
+		})
+
+		outFile := filepath.Join(t.TempDir(), "github_output")
+		t.Setenv("TARGET_REPO", "assets-dumper")
+		t.Setenv("GITHUB_OUTPUT", outFile)
+
+		if err := run([]string{"assets-dumper"}); err != nil {
+			t.Fatalf("run(assets-dumper) failed: %v", err)
+		}
+		if !dispatched || merges != 0 {
+			t.Fatalf("dispatched=%v merges=%d, want true and 0", dispatched, merges)
+		}
+		gotOut, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(string(gotOut)) != "sha="+afterSHA {
+			t.Fatalf("GITHUB_OUTPUT = %q, want %q", strings.TrimSpace(string(gotOut)), "sha="+afterSHA)
+		}
+	})
+
+	t.Run("dispatch failure stops without merging or writing sha", func(t *testing.T) {
+		router := makeWorkflowAPIRouter(adFx, beforeSHA)
+		var merges int
+		injectGH(t, func(args ...string) (string, string, error) {
+			ep := apiEndpointFromArgs(args)
+			if body, ok := router(ep); ok {
+				return body, "", nil
+			}
+			switch {
+			case ep == "repos/arisu-archive/assets-dumper/commits/master":
+				return fmt.Sprintf(`{"sha":%q}`, beforeSHA), "", nil
+			case strings.HasSuffix(ep, "/dispatches"):
+				return `{"workflow_run_id":7020}`, "", nil
+			case ep == "repos/arisu-archive/assets-dumper/actions/runs/7020":
+				return `{"id":7020,"status":"completed","conclusion":"failure","html_url":"https://github.com/arisu-archive/assets-dumper/actions/runs/7020"}`, "", nil
+			case strings.HasSuffix(ep, "/merge"):
+				merges++
+				return "", "must not merge", errors.New("exit 1")
+			default:
+				return "", fmt.Sprintf("unexpected gh call: %v", args), errors.New("exit 1")
+			}
+		})
+
+		outFile := filepath.Join(t.TempDir(), "github_output")
+		t.Setenv("TARGET_REPO", "assets-dumper")
+		t.Setenv("GITHUB_OUTPUT", outFile)
+
+		err := run([]string{"assets-dumper"})
+		if err == nil || !strings.Contains(err.Error(), "concluded failure") {
+			t.Fatalf("expected dispatch failure error, got %v", err)
+		}
+		if merges != 0 {
+			t.Fatalf("expected 0 merges, got %d", merges)
+		}
+		if _, statErr := os.Stat(outFile); !os.IsNotExist(statErr) {
+			t.Fatalf("GITHUB_OUTPUT must not be written on failure")
+		}
+	})
+
+	t.Run("PR CI failure stops without merging or writing sha", func(t *testing.T) {
+		router := makeWorkflowAPIRouter(adFx, beforeSHA)
+		var merges int
+		injectGH(t, func(args ...string) (string, string, error) {
+			ep := apiEndpointFromArgs(args)
+			if body, ok := router(ep); ok {
+				return body, "", nil
+			}
+			switch {
+			case ep == "repos/arisu-archive/assets-dumper/commits/master":
+				return fmt.Sprintf(`{"sha":%q}`, beforeSHA), "", nil
+			case strings.HasSuffix(ep, "/dispatches"):
+				return `{"workflow_run_id":7030}`, "", nil
+			case ep == "repos/arisu-archive/assets-dumper/actions/runs/7030":
+				return `{"id":7030,"status":"completed","conclusion":"success"}`, "", nil
+			case ep == "repos/arisu-archive/assets-dumper/pulls?state=open&base=master&head=arisu-archive%3Achore%2Fbump-flatbuffers&per_page=100":
+				return fmt.Sprintf(`[{"number":106,"state":"open","draft":false,"head":{"ref":"chore/bump-flatbuffers","sha":%q,"repo":{"full_name":"arisu-archive/assets-dumper"}},"base":{"ref":"master","repo":{"full_name":"arisu-archive/assets-dumper"}}}]`, prHeadSHA), "", nil
+			case ep == "repos/arisu-archive/assets-dumper/actions/runs?event=pull_request&head_sha="+prHeadSHA+"&per_page=100":
+				return fmt.Sprintf(`{"workflow_runs":[{"id":7031,"workflow_id":%d,"event":"pull_request","status":"completed","conclusion":"cancelled","html_url":"https://github.com/arisu-archive/assets-dumper/actions/runs/7031","run_number":1,"run_attempt":1,"head_branch":"chore/bump-flatbuffers","head_sha":%q,"head_repository":{"full_name":"arisu-archive/assets-dumper"},"pull_requests":[{"number":106}]}]}`, ciID, prHeadSHA), "", nil
+			case strings.HasSuffix(ep, "/merge"):
+				merges++
+				return "", "must not merge", errors.New("exit 1")
+			default:
+				return "", fmt.Sprintf("unexpected gh call: %v", args), errors.New("exit 1")
+			}
+		})
+
+		outFile := filepath.Join(t.TempDir(), "github_output")
+		t.Setenv("TARGET_REPO", "assets-dumper")
+		t.Setenv("GITHUB_OUTPUT", outFile)
+
+		err := run([]string{"assets-dumper"})
+		if err == nil || !strings.Contains(err.Error(), "cancelled") {
+			t.Fatalf("expected CI cancelled error, got %v", err)
+		}
+		if merges != 0 {
+			t.Fatalf("expected 0 merges, got %d", merges)
+		}
+		if _, statErr := os.Stat(outFile); !os.IsNotExist(statErr) {
+			t.Fatalf("GITHUB_OUTPUT must not be written on CI failure")
+		}
+	})
+}
+
+func TestBumpAndReleaseFlow(t *testing.T) {
+	noSleep(t)
+	setPollBounds(t, 3, 5)
+
+	t.Run("flatbuffers update waits for both PR workflows, squashes, waits on release push, and returns tag", func(t *testing.T) {
+		const (
+			masterSHA   = "0000000000000000000000000000000000000001"
+			updateHead  = "1111111111111111111111111111111111111111"
+			updateMerge = "2222222222222222222222222222222222222222"
+			relHead     = "3333333333333333333333333333333333333333"
+			relMerge    = "4444444444444444444444444444444444444444"
+			branch      = "feat/generate-schema-1.76.490871"
+		)
+		fx := makeAllRepoFixtures(true)[1] // plana-flatbuffers (2 PR workflows)
+		router := makeWorkflowAPIRouter(fx, masterSHA)
+		dispatchID := fx.dispatches[0].wantID
+		goWFID, pyWFID := fx.wantPRIDs[0], fx.wantPRIDs[1]
+		rpWFID := fx.wantReleaseID
+
+		for _, relPushConclusion := range []string{"success", "failure"} {
+			t.Run("release_push_"+relPushConclusion, func(t *testing.T) {
+				var calls []string
+				relPushWatched := false
+				gh := &GHClient{
+					Repo: fx.repo,
+					runGH: func(args ...string) (string, string, error) {
+						ep := apiEndpointFromArgs(args)
+						if body, ok := router(ep); ok {
+							return body, "", nil
+						}
+						calls = append(calls, ep)
+						switch {
+						case ep == "repos/arisu-archive/plana-flatbuffers/commits/master":
+							return fmt.Sprintf(`{"sha":%q}`, masterSHA), "", nil
+						case ep == fmt.Sprintf("repos/arisu-archive/plana-flatbuffers/actions/workflows/%d/dispatches", dispatchID):
+							p := fieldParams(args)
+							if p["inputs[version]"] != "1.76.490871" || p["ref"] != "master" {
+								return "", fmt.Sprintf("bad dispatch params: %v", p), errors.New("exit 1")
+							}
+							return `{"workflow_run_id":8001}`, "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/actions/runs/8001":
+							return `{"id":8001,"status":"completed","conclusion":"success"}`, "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/pulls?state=open&base=master&head=arisu-archive%3Afeat%2Fgenerate-schema-1.76.490871&per_page=100":
+							return fmt.Sprintf(`[{"number":89,"state":"open","draft":false,"head":{"ref":%q,"sha":%q,"repo":{"full_name":%q}},"base":{"ref":"master","repo":{"full_name":%q}}}]`, branch, updateHead, fx.repo, fx.repo), "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/actions/runs?event=pull_request&head_sha="+updateHead+"&per_page=100":
+							return fmt.Sprintf(`{"workflow_runs":[
+								{"id":8100,"workflow_id":%d,"event":"pull_request","status":"completed","conclusion":"failure","run_number":10,"run_attempt":1,"head_branch":%q,"head_sha":%q,"head_repository":{"full_name":%q},"pull_requests":[{"number":89}]},
+								{"id":8101,"workflow_id":%d,"event":"pull_request","status":"completed","conclusion":"success","run_number":10,"run_attempt":2,"head_branch":%q,"head_sha":%q,"head_repository":{"full_name":%q},"pull_requests":[{"number":89}]},
+								{"id":8102,"workflow_id":%d,"event":"pull_request","status":"completed","conclusion":"success","run_number":11,"run_attempt":1,"head_branch":%q,"head_sha":%q,"head_repository":{"full_name":%q},"pull_requests":[{"number":89}]},
+								{"id":8103,"workflow_id":999999,"event":"pull_request","status":"completed","conclusion":"failure","run_number":12,"run_attempt":1,"head_branch":%q,"head_sha":%q,"head_repository":{"full_name":%q},"pull_requests":[{"number":89}]}
+							]}`, goWFID, branch, updateHead, fx.repo, goWFID, branch, updateHead, fx.repo, pyWFID, branch, updateHead, fx.repo, branch, updateHead, fx.repo), "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/pulls/89/merge":
+							p := fieldParams(args)
+							if p["sha"] != updateHead || p["merge_method"] != "squash" {
+								return "", fmt.Sprintf("bad merge params: %v", p), errors.New("exit 1")
+							}
+							return fmt.Sprintf(`{"merged":true,"sha":%q}`, updateMerge), "", nil
+						case ep == fmt.Sprintf("repos/arisu-archive/plana-flatbuffers/actions/workflows/%d/runs?event=push&branch=master&head_sha=%s&per_page=100", rpWFID, updateMerge):
+							return fmt.Sprintf(`{"workflow_runs":[{"id":8200,"workflow_id":%d,"event":"push","status":"completed","conclusion":"success","run_number":20,"run_attempt":1,"head_branch":"master","head_sha":%q,"head_repository":{"full_name":%q}}]}`, rpWFID, updateMerge, fx.repo), "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/actions/runs/8200":
+							return `{"id":8200,"status":"completed","conclusion":"success"}`, "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/pulls?state=open&base=master&per_page=100":
+							return fmt.Sprintf(`[{"number":90,"state":"open","draft":false,"head":{"ref":"release-please--branches--master","sha":%q,"repo":{"full_name":%q}},"base":{"ref":"master","repo":{"full_name":%q}},"labels":[{"name":"autorelease: pending"}]}]`, relHead, fx.repo, fx.repo), "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/actions/runs?event=pull_request&head_sha="+relHead+"&per_page=100":
+							return fmt.Sprintf(`{"workflow_runs":[
+								{"id":8301,"workflow_id":%d,"event":"pull_request","status":"completed","conclusion":"success","run_number":21,"run_attempt":1,"head_branch":"release-please--branches--master","head_sha":%q,"head_repository":{"full_name":%q},"pull_requests":[{"number":90}]},
+								{"id":8302,"workflow_id":%d,"event":"pull_request","status":"completed","conclusion":"success","run_number":22,"run_attempt":1,"head_branch":"release-please--branches--master","head_sha":%q,"head_repository":{"full_name":%q},"pull_requests":[{"number":90}]}
+							]}`, goWFID, relHead, fx.repo, pyWFID, relHead, fx.repo), "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/pulls/90/merge":
+							p := fieldParams(args)
+							if p["sha"] != relHead || p["merge_method"] != "squash" {
+								return "", fmt.Sprintf("bad rel merge params: %v", p), errors.New("exit 1")
+							}
+							return fmt.Sprintf(`{"merged":true,"sha":%q}`, relMerge), "", nil
+						case ep == fmt.Sprintf("repos/arisu-archive/plana-flatbuffers/actions/workflows/%d/runs?event=push&branch=master&head_sha=%s&per_page=100", rpWFID, relMerge):
+							return fmt.Sprintf(`{"workflow_runs":[{"id":8400,"workflow_id":%d,"event":"push","status":"completed","conclusion":%q,"run_number":23,"run_attempt":1,"head_branch":"master","head_sha":%q,"head_repository":{"full_name":%q}}]}`, rpWFID, relPushConclusion, relMerge, fx.repo), "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/actions/runs/8400":
+							relPushWatched = true
+							return fmt.Sprintf(`{"id":8400,"status":"completed","conclusion":%q}`, relPushConclusion), "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/releases?per_page=20":
+							if !relPushWatched {
+								return "", "listed releases before waiting on release push", errors.New("exit 1")
+							}
+							return fmt.Sprintf(`[{"tag_name":"v0.22.0","target_commitish":%q,"draft":false},{"tag_name":"v0.21.0","target_commitish":%q,"draft":false}]`, relMerge, masterSHA), "", nil
+						default:
+							return "", fmt.Sprintf("unexpected gh call: %v", args), errors.New("exit 1")
+						}
+					},
+				}
+
+				tag, err := RunFlatbuffers(gh, "1.76.490871", branch)
+				if relPushConclusion == "failure" {
+					if err == nil || tag != "" || !strings.Contains(err.Error(), "concluded failure") {
+						t.Fatalf("expected error and empty tag on failed release push, got (%q, %v)", tag, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("RunFlatbuffers failed: %v", err)
+				}
+				if tag != "v0.22.0" || !relPushWatched {
+					t.Fatalf("got tag=%q relPushWatched=%v, want v0.22.0 and true", tag, relPushWatched)
+				}
+				for _, ep := range calls {
+					if strings.Contains(ep, "version.txt") || strings.Contains(ep, "go.mod") || strings.Contains(ep, "release-please-manifest") {
+						t.Fatalf("unexpected file inspection call %q", ep)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("second PR workflow runs are honored across branch filters without waiting on untriggered conditional filters", func(t *testing.T) {
+		const (
+			masterSHA  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+			updateHead = "1111111111111111111111111111111111111111"
+			branch     = "feat/generate-schema-1.76.490871"
+		)
+		cases := []struct {
+			name      string
+			branches  string
+			secondRun string // "", "success", or "failure"
+			wantMerge bool
+		}{
+			{"literal_green", "['master']", "success", true},
+			{"literal_red", "['master']", "failure", false},
+			{"glob_red", "['master*']", "failure", false},
+			{"optional_red", "['masters?']", "failure", false},
+			{"negated_red", "['master', '!maste?']", "failure", false},
+			{"untriggered_other_branch", "['develop']", "", true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fx := repoWorkflowFixture{
+					repo: "arisu-archive/plana-flatbuffers",
+					files: []WorkflowFile{
+						{Path: ".github/workflows/w.yml", Content: "name: Gen\non:\n  workflow_dispatch:\n    inputs:\n      version: {type: string}\njobs:\n  run:\n    runs-on: ubuntu-latest\n"},
+						{Path: ".github/workflows/x.yml", Content: "name: Check A\non: pull_request\njobs:\n  run:\n    runs-on: ubuntu-latest\n"},
+						{Path: ".github/workflows/y.yml", Content: fmt.Sprintf("name: Check B\non:\n  pull_request:\n    branches: %s\njobs:\n  run:\n    runs-on: ubuntu-latest\n", tc.branches)},
+						{Path: ".github/workflows/z.yml", Content: "name: Publish\non:\n  push:\n    branches: [master]\njobs:\n  rp:\n    steps:\n      - uses: googleapis/release-please-action@v4\n"},
+					},
+					actions: []ActionsWorkflow{
+						{ID: 1972, Path: ".github/workflows/w.yml", State: "active"},
+						{ID: 1973, Path: ".github/workflows/x.yml", State: "active"},
+						{ID: 1974, Path: ".github/workflows/y.yml", State: "active"},
+						{ID: 1975, Path: ".github/workflows/z.yml", State: "active"},
+					},
+				}
+				router := makeWorkflowAPIRouter(fx, masterSHA)
+				merges := 0
+
+				gh := &GHClient{
+					Repo: fx.repo,
+					runGH: func(args ...string) (string, string, error) {
+						ep := apiEndpointFromArgs(args)
+						if body, ok := router(ep); ok {
+							return body, "", nil
+						}
+						switch {
+						case ep == "repos/arisu-archive/plana-flatbuffers/commits/master":
+							return fmt.Sprintf(`{"sha":%q}`, masterSHA), "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/actions/workflows/1972/dispatches":
+							return `{"workflow_run_id":92001}`, "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/actions/runs/92001":
+							return `{"id":92001,"status":"completed","conclusion":"success"}`, "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/pulls?state=open&base=master&head=arisu-archive%3Afeat%2Fgenerate-schema-1.76.490871&per_page=100":
+							return fmt.Sprintf(`[{"number":89,"state":"open","draft":false,"head":{"ref":%q,"sha":%q,"repo":{"full_name":%q}},"base":{"ref":"master","repo":{"full_name":%q}}}]`, branch, updateHead, fx.repo, fx.repo), "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/actions/runs?event=pull_request&head_sha="+updateHead+"&per_page=100":
+							runs := []string{
+								fmt.Sprintf(`{"id":93973,"workflow_id":1973,"event":"pull_request","status":"completed","conclusion":"success","run_number":1,"run_attempt":1,"head_branch":%q,"head_sha":%q,"head_repository":{"full_name":%q},"pull_requests":[{"number":89}]}`, branch, updateHead, fx.repo),
+							}
+							if tc.secondRun != "" {
+								runs = append(runs, fmt.Sprintf(`{"id":93974,"workflow_id":1974,"event":"pull_request","status":"completed","conclusion":%q,"html_url":"https://github.com/arisu-archive/plana-flatbuffers/actions/runs/93974","run_number":1,"run_attempt":1,"head_branch":%q,"head_sha":%q,"head_repository":{"full_name":%q},"pull_requests":[{"number":89}]}`, tc.secondRun, branch, updateHead, fx.repo))
+							}
+							return `{"workflow_runs":[` + strings.Join(runs, ",") + `]}`, "", nil
+						case ep == "repos/arisu-archive/plana-flatbuffers/pulls/89/merge":
+							merges++
+							return "", "merge intercepted", errors.New("exit 1")
+						default:
+							return "", fmt.Sprintf("unexpected gh call: %v", args), errors.New("exit 1")
+						}
+					},
+				}
+
+				_, err := RunFlatbuffers(gh, "1.76.490871", branch)
+				if tc.wantMerge {
+					if merges != 1 {
+						t.Fatalf("expected 1 merge attempt, got %d (err=%v)", merges, err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), "concluded failure") || !strings.Contains(err.Error(), "runs/93974") {
+					t.Fatalf("expected second-CI failure with run URL, got %v", err)
+				}
+				if merges != 0 {
+					t.Fatalf("expected 0 merges, got %d", merges)
+				}
+			})
+		}
+	})
+
+	t.Run("run 404 fails immediately without retrying HTTP error", func(t *testing.T) {
+		reads := 0
+		gh := &GHClient{
+			Repo: "arisu-archive/plana-flatbuffers",
+			runGH: func(args ...string) (string, string, error) {
+				reads++
+				return "", "gh: Not Found (HTTP 404)", errors.New("exit 1")
 			},
+		}
+		err := gh.WatchRun(92001, "flatbuffers")
+		if err == nil || reads != 1 {
+			t.Fatalf("expected immediate failure on 404 in 1 read, got reads=%d err=%v", reads, err)
+		}
+	})
+
+	t.Run("resumes release when update PR is merged but not yet in latest tag (plana-dao #8 vs v1.1.0)", func(t *testing.T) {
+		const (
+			merge8   = "09a12e98bc56841fcd72af09252a6710cd3cef03"
+			relHead  = "5555555555555555555555555555555555555555"
+			relMerge = "25a777b0fae01f6cb8272b2d9d66f6407c4ccdb8"
+			branch   = "feat/generate-dao-1.76.490871"
+		)
+		fx := makeAllRepoFixtures(true)[5] // plana-dao
+		router := makeWorkflowAPIRouter(fx, merge8)
+		dispatchID, ciID, rpID := fx.dispatches[0].wantID, fx.wantPRIDs[0], fx.wantReleaseID
+
+		gh := &GHClient{
+			Repo: fx.repo,
+			runGH: func(args ...string) (string, string, error) {
+				ep := apiEndpointFromArgs(args)
+				if body, ok := router(ep); ok {
+					return body, "", nil
+				}
+				switch {
+				case ep == "repos/arisu-archive/plana-dao/commits/master":
+					return fmt.Sprintf(`{"sha":%q}`, merge8), "", nil
+				case ep == fmt.Sprintf("repos/arisu-archive/plana-dao/actions/workflows/%d/dispatches", dispatchID):
+					p := fieldParams(args)
+					if p["inputs[version]"] != "1.76.490871" || p["inputs[flatbuffers_version]"] != "v0.22.0" {
+						return "", fmt.Sprintf("bad dao dispatch params: %v", p), errors.New("exit 1")
+					}
+					return `{"workflow_run_id":8601}`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/actions/runs/8601":
+					return `{"id":8601,"status":"completed","conclusion":"success"}`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/pulls?state=open&base=master&head=arisu-archive%3Afeat%2Fgenerate-dao-1.76.490871&per_page=100":
+					return `[]`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/releases/latest":
+					return `{"tag_name":"v1.1.0"}`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/pulls?state=closed&base=master&head=arisu-archive%3Afeat%2Fgenerate-dao-1.76.490871&per_page=100":
+					return fmt.Sprintf(`[{"number":8,"state":"closed","merged_at":"2026-12-29T17:06:51Z","merge_commit_sha":%q,"head":{"ref":%q,"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":%q}},"base":{"ref":"master","repo":{"full_name":%q}}}]`, merge8, branch, fx.repo, fx.repo), "", nil
+				case ep == "repos/arisu-archive/plana-dao/compare/v1.1.0..."+merge8:
+					return `{"status":"ahead","ahead_by":1,"behind_by":0}`, "", nil
+				case ep == fmt.Sprintf("repos/arisu-archive/plana-dao/actions/workflows/%d/runs?event=push&branch=master&head_sha=%s&per_page=100", rpID, merge8):
+					return fmt.Sprintf(`{"workflow_runs":[{"id":8602,"workflow_id":%d,"event":"push","status":"completed","conclusion":"success","run_number":1,"run_attempt":1,"head_branch":"master","head_sha":%q,"head_repository":{"full_name":%q}}]}`, rpID, merge8, fx.repo), "", nil
+				case ep == "repos/arisu-archive/plana-dao/actions/runs/8602":
+					return `{"id":8602,"status":"completed","conclusion":"success"}`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/pulls?state=open&base=master&per_page=100":
+					return fmt.Sprintf(`[{"number":9,"state":"open","draft":false,"head":{"ref":"release-please--branches--master--components--plana-dao","sha":%q,"repo":{"full_name":%q}},"base":{"ref":"master","repo":{"full_name":%q}},"labels":[{"name":"autorelease: pending"}]}]`, relHead, fx.repo, fx.repo), "", nil
+				case ep == "repos/arisu-archive/plana-dao/actions/runs?event=pull_request&head_sha="+relHead+"&per_page=100":
+					return fmt.Sprintf(`{"workflow_runs":[{"id":8603,"workflow_id":%d,"event":"pull_request","status":"completed","conclusion":"success","run_number":2,"run_attempt":1,"head_branch":"release-please--branches--master--components--plana-dao","head_sha":%q,"head_repository":{"full_name":%q},"pull_requests":[{"number":9}]}]}`, ciID, relHead, fx.repo), "", nil
+				case ep == "repos/arisu-archive/plana-dao/pulls/9/merge":
+					p := fieldParams(args)
+					if p["sha"] != relHead || p["merge_method"] != "squash" {
+						return "", fmt.Sprintf("bad rel merge params: %v", p), errors.New("exit 1")
+					}
+					return fmt.Sprintf(`{"merged":true,"sha":%q}`, relMerge), "", nil
+				case ep == fmt.Sprintf("repos/arisu-archive/plana-dao/actions/workflows/%d/runs?event=push&branch=master&head_sha=%s&per_page=100", rpID, relMerge):
+					return fmt.Sprintf(`{"workflow_runs":[{"id":8604,"workflow_id":%d,"event":"push","status":"completed","conclusion":"success","run_number":3,"run_attempt":1,"head_branch":"master","head_sha":%q,"head_repository":{"full_name":%q}}]}`, rpID, relMerge, fx.repo), "", nil
+				case ep == "repos/arisu-archive/plana-dao/actions/runs/8604":
+					return `{"id":8604,"status":"completed","conclusion":"success"}`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/releases?per_page=20":
+					// Exercise commits endpoint tag lookup when target_commitish is a branch name.
+					return `[{"tag_name":"v1.2.0","target_commitish":"master","draft":false}]`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/commits/v1.2.0":
+					return fmt.Sprintf(`{"sha":%q}`, relMerge), "", nil
+				default:
+					return "", fmt.Sprintf("unexpected gh call: %v", args), errors.New("exit 1")
+				}
+			},
+		}
+
+		tag, err := RunDAO(gh, "1.76.490871", "v0.22.0", branch)
+		if err != nil {
+			t.Fatalf("RunDAO resume failed: %v", err)
+		}
+		if tag != "v1.2.0" {
+			t.Fatalf("got tag %q, want v1.2.0", tag)
+		}
+	})
+
+	t.Run("reuses tag containing merged update when no release PR exists without watching unrelated later master push", func(t *testing.T) {
+		const (
+			merge8         = "09a12e98bc56841fcd72af09252a6710cd3cef03"
+			unrelatedLater = "9e9a3919626dcb2d2995084a0ce8fb3cb3411b20"
+			branch         = "feat/generate-dao-1.76.490871"
+		)
+		fx := makeAllRepoFixtures(true)[5] // plana-dao
+		router := makeWorkflowAPIRouter(fx, unrelatedLater)
+		dispatchID, rpID := fx.dispatches[0].wantID, fx.wantReleaseID
+		latestCalls := 0
+
+		gh := &GHClient{
+			Repo: fx.repo,
+			runGH: func(args ...string) (string, string, error) {
+				ep := apiEndpointFromArgs(args)
+				if body, ok := router(ep); ok {
+					return body, "", nil
+				}
+				switch {
+				case ep == "repos/arisu-archive/plana-dao/commits/master":
+					return fmt.Sprintf(`{"sha":%q}`, unrelatedLater), "", nil
+				case ep == fmt.Sprintf("repos/arisu-archive/plana-dao/actions/workflows/%d/dispatches", dispatchID):
+					return `{"workflow_run_id":8611}`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/actions/runs/8611":
+					return `{"id":8611,"status":"completed","conclusion":"success"}`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/pulls?state=open&base=master&head=arisu-archive%3Afeat%2Fgenerate-dao-1.76.490871&per_page=100":
+					return `[]`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/releases/latest":
+					latestCalls++
+					if latestCalls == 1 {
+						return `{"tag_name":"v1.1.0"}`, "", nil
+					}
+					return `{"tag_name":"v1.2.0"}`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/pulls?state=closed&base=master&head=arisu-archive%3Afeat%2Fgenerate-dao-1.76.490871&per_page=100":
+					return fmt.Sprintf(`[{"number":8,"state":"closed","merged_at":"2026-12-29T17:06:51Z","merge_commit_sha":%q,"head":{"ref":%q,"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":%q}},"base":{"ref":"master","repo":{"full_name":%q}}}]`, merge8, branch, fx.repo, fx.repo), "", nil
+				case ep == "repos/arisu-archive/plana-dao/compare/v1.1.0..."+merge8:
+					return `{"status":"ahead"}`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/compare/v1.2.0..."+merge8:
+					return `{"status":"behind"}`, "", nil
+				case ep == fmt.Sprintf("repos/arisu-archive/plana-dao/actions/workflows/%d/runs?event=push&branch=master&head_sha=%s&per_page=100", rpID, merge8):
+					return fmt.Sprintf(`{"workflow_runs":[{"id":8612,"workflow_id":%d,"event":"push","status":"completed","conclusion":"success","run_number":1,"run_attempt":1,"head_branch":"master","head_sha":%q,"head_repository":{"full_name":%q}}]}`, rpID, merge8, fx.repo), "", nil
+				case ep == "repos/arisu-archive/plana-dao/actions/runs/8612":
+					return `{"id":8612,"status":"completed","conclusion":"success"}`, "", nil
+				case ep == "repos/arisu-archive/plana-dao/pulls?state=open&base=master&per_page=100":
+					return `[]`, "", nil
+				default:
+					return "", fmt.Sprintf("unexpected gh call (must not watch unrelated later master push): %v", args), errors.New("exit 1")
+				}
+			},
+		}
+
+		tag, err := RunDAO(gh, "1.76.490871", "v0.22.0", branch)
+		if err != nil {
+			t.Fatalf("RunDAO failed: %v", err)
+		}
+		if tag != "v1.2.0" {
+			t.Fatalf("got tag %q, want v1.2.0", tag)
+		}
+	})
+
+	t.Run("already released update reuses latest tag without merging unrelated pending release PR (go-plana #51 in v2.0.0)", func(t *testing.T) {
+		const (
+			masterSHA = "d9aff19e1397604d8740b3c59724cad99ec8e003"
+			pr51Merge = "fdefb1912147a7b12073eea5a9668cd13972cf19"
+			branch    = "chore/bump-deps-v0.21.0-v1.11.0-v2.8.0"
+		)
+		fx := makeAllRepoFixtures(true)[8] // go-plana
+		router := makeWorkflowAPIRouter(fx, masterSHA)
+		dispatchID := fx.dispatches[0].wantID
+		merges := 0
+
+		gh := &GHClient{
+			Repo: fx.repo,
+			runGH: func(args ...string) (string, string, error) {
+				ep := apiEndpointFromArgs(args)
+				if body, ok := router(ep); ok {
+					return body, "", nil
+				}
+				switch {
+				case ep == "repos/arisu-archive/go-plana/commits/master":
+					return fmt.Sprintf(`{"sha":%q}`, masterSHA), "", nil
+				case ep == fmt.Sprintf("repos/arisu-archive/go-plana/actions/workflows/%d/dispatches", dispatchID):
+					p := fieldParams(args)
+					if p["inputs[flatbuffers_version]"] != "v0.21.0" || p["inputs[protos_version]"] != "v1.11.0" || p["inputs[encoder_version]"] != "v2.8.0" {
+						return "", fmt.Sprintf("bad go-client dispatch params: %v", p), errors.New("exit 1")
+					}
+					return `{"workflow_run_id":8701}`, "", nil
+				case ep == "repos/arisu-archive/go-plana/actions/runs/8701":
+					return `{"id":8701,"status":"completed","conclusion":"success"}`, "", nil
+				case ep == "repos/arisu-archive/go-plana/pulls?state=open&base=master&head=arisu-archive%3Achore%2Fbump-deps-v0.21.0-v1.11.0-v2.8.0&per_page=100":
+					return `[]`, "", nil
+				case ep == "repos/arisu-archive/go-plana/releases/latest":
+					return `{"tag_name":"v2.0.0"}`, "", nil
+				case ep == "repos/arisu-archive/go-plana/pulls?state=closed&base=master&head=arisu-archive%3Achore%2Fbump-deps-v0.21.0-v1.11.0-v2.8.0&per_page=100":
+					return fmt.Sprintf(`[{"number":51,"state":"closed","merged_at":"2026-12-25T06:14:19Z","merge_commit_sha":%q,"head":{"ref":%q,"sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":%q}},"base":{"ref":"master","repo":{"full_name":%q}}}]`, pr51Merge, branch, fx.repo, fx.repo), "", nil
+				case ep == "repos/arisu-archive/go-plana/compare/v2.0.0..."+pr51Merge:
+					return `{"status":"behind","ahead_by":0,"behind_by":5}`, "", nil
+				case strings.HasSuffix(ep, "/merge"):
+					merges++
+					return "", "must not merge unrelated PR #57", errors.New("exit 1")
+				default:
+					return "", fmt.Sprintf("unexpected gh call: %v", args), errors.New("exit 1")
+				}
+			},
+		}
+
+		tag, err := RunGoClient(gh, "v0.21.0", "v1.11.0", "v2.8.0")
+		if err != nil {
+			t.Fatalf("RunGoClient failed: %v", err)
+		}
+		if tag != "v2.0.0" {
+			t.Fatalf("got tag %q, want v2.0.0", tag)
+		}
+		if merges != 0 {
+			t.Fatalf("expected 0 merges, got %d", merges)
+		}
+	})
+
+	t.Run("no changes and no prior merged PR reuses latest release without touching unrelated release PR", func(t *testing.T) {
+		fc := &fakeClient{
+			catalog:   catalogForFixture(t, "arona-protos", true),
+			latestTag: "v1.11.0",
+			releasePR: &PR{Number: 99, HeadSHA: strings.Repeat("9", 40), HeadRef: "release-please--branches--master", BaseRef: "master"},
+		}
+		tag, err := RunProtos(fc, "1.99.0", "v0.15.0", "chore/generate-protos-1.99.0")
+		if err != nil {
+			t.Fatalf("RunProtos failed: %v", err)
+		}
+		if tag != "v1.11.0" {
+			t.Fatalf("got tag %q, want v1.11.0", tag)
+		}
+		want := map[string]string{"version": "1.99.0", "flatbuffers_version": "v0.15.0"}
+		if len(fc.dispatchCalls) != 1 || !maps.Equal(fc.dispatchCalls[0].inputs, want) || len(fc.mergedPRNums) != 0 {
+			t.Fatalf("dispatches=%v merges=%v, want 1 dispatch with %v and 0 merges", fc.dispatchCalls, fc.mergedPRNums, want)
+		}
+	})
+}
+
+func TestStageCLIWiringAndValidation(t *testing.T) {
+	noSleep(t)
+
+	t.Run("usage and missing env checks reject before calling gh", func(t *testing.T) {
+		if err := run(nil); err == nil || !strings.Contains(err.Error(), "<flatbuffers|protos|dao|encoder|go-client|assets-dumper|data>") {
+			t.Fatalf("unexpected usage error: %v", err)
+		}
+		t.Setenv("TARGET_REPO", "plana-dao")
+		t.Setenv("VER", "1.76.490871")
+		t.Setenv("FB_TAG", "")
+		t.Setenv("BRANCH", "feat/generate-dao-1.76.490871")
+		if err := run([]string{"dao"}); err == nil || !strings.Contains(err.Error(), "missing required env FB_TAG") {
+			t.Fatalf("expected missing FB_TAG error, got %v", err)
+		}
+	})
+
+	t.Run("encoder passes go_package, version, and protos_version", func(t *testing.T) {
+		fc := &fakeClient{
+			catalog:   catalogForFixture(t, "protocol-encoder-go", true),
+			latestTag: "v2.8.1",
+		}
+		tag, err := RunEncoder(fc, "plana", "1.76.490871", "v1.12.0")
+		if err != nil {
+			t.Fatalf("RunEncoder failed: %v", err)
+		}
+		if tag != "v2.8.1" {
+			t.Fatalf("got tag %q, want v2.8.1", tag)
+		}
+		want := map[string]string{"go_package": "plana", "version": "1.76.490871", "protos_version": "v1.12.0"}
+		if len(fc.dispatchCalls) != 1 || !maps.Equal(fc.dispatchCalls[0].inputs, want) {
+			t.Fatalf("dispatch calls = %+v, want inputs %v", fc.dispatchCalls, want)
+		}
+	})
+}
+
+func TestDataStageAndResume(t *testing.T) {
+	noSleep(t)
+	const (
+		ver      = "1.76.490871"
+		resVer   = "1.76.490871-r123"
+		sameTree = "1111111111111111111111111111111111111111"
+		diffTree = "2222222222222222222222222222222222222222"
+		adSHA    = "2e7fe786d0afc162baa3d3b28c7b6c68f07fe906"
+	)
+
+	t.Run("japan (via ResumeData on older version) and global dispatch exact inputs, download dispatched run artifact, and merge assets before version", func(t *testing.T) {
+		for _, tc := range []struct {
+			client string
+			region string
+			runID  int64
+			resume bool
+		}{
+			{"plana", "japan", 4242, true},
+			{"arona", "global", 4243, false},
+		} {
+			t.Run(tc.region, func(t *testing.T) {
+				cat := catalogForFixture(t, "bluearchive-data", true)
+				wantInputs := map[string]string{
+					"expected_client_version": ver,
+					"assets_dumper_version":   adSHA,
+				}
+				wantDataWF, err := cat.ResolveDispatch(DispatchRequest{
+					Stage:  "data-" + tc.region,
+					Inputs: wantInputs,
+					Server: tc.region,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				fc := &fakeClient{
+					catalog: cat,
+					files: map[string]string{
+						"master:key-tools/" + tc.client + ".txt": "v2.0.0\n",
+						"master:" + tc.region + ".txt":           "1.75.479435-r10\n",
+					},
+					artifactVer: resVer,
+					prs: map[string]*PR{
+						"chore/bump-" + tc.region + "-assets-" + resVer + "->" + tc.region: {Number: 101, HeadSHA: strings.Repeat("1", 40)},
+						"chore/bump-" + tc.region + "-version-" + resVer + "->master":      {Number: 102, HeadSHA: strings.Repeat("2", 40)},
+					},
+					onDispatch: func(int64, string, map[string]string) (int64, error) {
+						return tc.runID, nil
+					},
+				}
+
+				if tc.resume {
+					err = ResumeData(fc, tc.client, tc.region, ver, "v2.0.0", adSHA, t.TempDir())
+				} else {
+					err = RunData(fc, tc.client, tc.region, ver, "v2.0.0", adSHA, t.TempDir())
+				}
+				if err != nil {
+					t.Fatalf("data stage(%s) failed: %v", tc.region, err)
+				}
+				if len(fc.dispatchCalls) != 1 || fc.dispatchCalls[0].workflowID != wantDataWF.ID || !maps.Equal(fc.dispatchCalls[0].inputs, wantInputs) {
+					t.Fatalf("dispatchCalls = %+v, want workflow %d with %v", fc.dispatchCalls, wantDataWF.ID, wantInputs)
+				}
+				wantDL := []downloadCall{{runID: tc.runID, name: "release-chain-result"}}
+				if !slices.Equal(fc.downloadCalls, wantDL) {
+					t.Fatalf("downloadCalls = %+v, want %+v", fc.downloadCalls, wantDL)
+				}
+				if !slices.Equal(fc.mergedPRNums, []int{101, 102}) {
+					t.Fatalf("merged PR order = %v, want [101 102] (assets before version)", fc.mergedPRNums)
+				}
+			})
+		}
+	})
+
+	t.Run("missing assets PR requires region branch tree to match release tree before merging version PR", func(t *testing.T) {
+		fcOK := &fakeClient{
+			catalog:      catalogForFixture(t, "bluearchive-data", true),
+			files:        map[string]string{"master:key-tools/arona.txt": "v2.0.0\n"},
 			artifactVer:  resVer,
 			releaseTrees: map[string]string{"global-" + resVer: sameTree},
 			branchTrees:  map[string]string{"global": sameTree},
@@ -266,30 +1036,16 @@ func TestRunDataTreeCheckAndValidation(t *testing.T) {
 				"chore/bump-global-version-" + resVer + "->master": {Number: 55, HeadSHA: strings.Repeat("5", 40)},
 			},
 		}
-		fc.onMerge = func(pr *PR, req []string) (string, error) {
-			if len(req) != 0 {
-				t.Errorf("data PR #%d should not require CI checks, got %v", pr.Number, req)
-			}
-			if pr.Number == 55 {
-				fc.files["master:global.txt"] = resVer + "\n"
-			}
-			return strings.Repeat("c", 40), nil
+		if err := RunData(fcOK, "arona", "global", ver, "v2.0.0", adSHA, t.TempDir()); err != nil {
+			t.Fatalf("matching tree failed: %v", err)
+		}
+		if !slices.Equal(fcOK.mergedPRNums, []int{55}) {
+			t.Fatalf("merged = %v, want [55]", fcOK.mergedPRNums)
 		}
 
-		if err := RunData(fc, "arona", "global", ver, "v1.6.2", strings.Repeat("d", 40), t.TempDir()); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if len(fc.mergedPRs) != 1 || fc.mergedPRs[0] != 55 {
-			t.Fatalf("expected version PR #55 merged, got %v", fc.mergedPRs)
-		}
-	})
-
-	t.Run("mismatched tree aborts before merging version PR", func(t *testing.T) {
-		fc := &fakeClient{
-			files: map[string]string{
-				"master:key-tools/arona.txt": "v1.6.2\n",
-				"master:global.txt":          "1.86.0-r100\n",
-			},
+		fcBad := &fakeClient{
+			catalog:      catalogForFixture(t, "bluearchive-data", true),
+			files:        map[string]string{"master:key-tools/arona.txt": "v2.0.0\n"},
 			artifactVer:  resVer,
 			releaseTrees: map[string]string{"global-" + resVer: sameTree},
 			branchTrees:  map[string]string{"global": diffTree},
@@ -297,1039 +1053,90 @@ func TestRunDataTreeCheckAndValidation(t *testing.T) {
 				"chore/bump-global-version-" + resVer + "->master": {Number: 55, HeadSHA: strings.Repeat("5", 40)},
 			},
 		}
-
-		err := RunData(fc, "arona", "global", ver, "v1.6.2", strings.Repeat("d", 40), t.TempDir())
+		err := RunData(fcBad, "arona", "global", ver, "v2.0.0", adSHA, t.TempDir())
 		if err == nil || !strings.Contains(err.Error(), "does not match release") {
 			t.Fatalf("expected tree mismatch error, got %v", err)
 		}
-		if len(fc.mergedPRs) != 0 {
-			t.Fatalf("must not merge version PR on tree mismatch, merged=%v", fc.mergedPRs)
+		if len(fcBad.mergedPRNums) != 0 {
+			t.Fatalf("must not merge version PR on tree mismatch, merged=%v", fcBad.mergedPRNums)
 		}
 	})
 
-	t.Run("wrong patch prefix fails before PR lookup", func(t *testing.T) {
-		fc := &fakeClient{
-			files:       map[string]string{"master:key-tools/arona.txt": "v1.6.2\n"},
-			artifactVer: "1.86.0-r999",
+	t.Run("wrong version prefix or download failure aborts without merging", func(t *testing.T) {
+		fcPrefix := &fakeClient{
+			catalog:     catalogForFixture(t, "bluearchive-data", true),
+			files:       map[string]string{"master:key-tools/arona.txt": "v2.0.0\n"},
+			artifactVer: "1.99.0-r1",
 		}
-		err := RunData(fc, "arona", "global", ver, "v1.6.2", strings.Repeat("d", 40), t.TempDir())
-		if err == nil || !strings.Contains(err.Error(), "invalid resource version") {
+		if err := RunData(fcPrefix, "arona", "global", ver, "v2.0.0", adSHA, t.TempDir()); err == nil || !strings.Contains(err.Error(), "invalid resource version") {
 			t.Fatalf("expected invalid resource version error, got %v", err)
 		}
-	})
 
-	t.Run("merged version PR with stale patch for same APK fails final readback", func(t *testing.T) {
-		fc := &fakeClient{
-			files: map[string]string{
-				"master:key-tools/arona.txt": "v1.6.2\n",
-				"master:global.txt":          ver + "-r100\n",
-			},
-			artifactVer:  resVer,
-			releaseTrees: map[string]string{"global-" + resVer: sameTree},
-			branchTrees:  map[string]string{"global": sameTree},
-			prs: map[string]*PR{
-				"chore/bump-global-version-" + resVer + "->master": {Number: 56, HeadSHA: strings.Repeat("6", 40)},
-			},
-		}
-
-		err := RunData(fc, "arona", "global", ver, "v1.6.2", strings.Repeat("d", 40), t.TempDir())
-		if err == nil || !strings.Contains(err.Error(), "master:global.txt") {
-			t.Fatalf("expected master:global.txt mismatch error, got %v", err)
-		}
-		if len(fc.mergedPRs) != 1 || fc.mergedPRs[0] != 56 {
-			t.Fatalf("expected version PR #56 merged before readback check, got %v", fc.mergedPRs)
-		}
-	})
-
-	t.Run("failed download preserves existing tempDir/res files and ignores stale version.txt", func(t *testing.T) {
-		tmp := t.TempDir()
-		existingDir := filepath.Join(tmp, "res")
-		if err := os.MkdirAll(existingDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		unrelated := filepath.Join(existingDir, "unrelated.txt")
-		staleVer := filepath.Join(existingDir, "version.txt")
-		if err := os.WriteFile(unrelated, []byte("keep-me"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(staleVer, []byte(resVer+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		fc := &fakeClient{
-			files:       map[string]string{"master:key-tools/arona.txt": "v1.6.2\n"},
+		fcDL := &fakeClient{
+			catalog:     catalogForFixture(t, "bluearchive-data", true),
+			files:       map[string]string{"master:key-tools/arona.txt": "v2.0.0\n"},
 			downloadErr: errors.New("artifact download failed"),
 			prs: map[string]*PR{
 				"chore/bump-global-version-" + resVer + "->master": {Number: 57, HeadSHA: strings.Repeat("7", 40)},
 			},
 		}
-
-		err := RunData(fc, "arona", "global", ver, "v1.6.2", strings.Repeat("d", 40), tmp)
-		if err == nil || !strings.Contains(err.Error(), "artifact download failed") {
+		if err := RunData(fcDL, "arona", "global", ver, "v2.0.0", adSHA, t.TempDir()); err == nil || !strings.Contains(err.Error(), "artifact download failed") {
 			t.Fatalf("expected download error, got %v", err)
 		}
-		if got, err := os.ReadFile(unrelated); err != nil || string(got) != "keep-me" {
-			t.Fatalf("pre-existing unrelated.txt was modified or removed: content=%q err=%v", got, err)
-		}
-		if got, err := os.ReadFile(staleVer); err != nil || trimLine(string(got)) != resVer {
-			t.Fatalf("pre-existing version.txt was modified or removed: content=%q err=%v", got, err)
-		}
-		if len(fc.mergedPRs) != 0 {
-			t.Fatalf("must not proceed using stale version.txt, merged=%v", fc.mergedPRs)
-		}
-	})
-}
-
-func TestRunBumpAndReleaseHappyPath(t *testing.T) {
-	noSleep(t)
-	bumpMergeSHA := strings.Repeat("a", 40)
-	relMergeSHA := strings.Repeat("b", 40)
-
-	fc := &fakeClient{
-		latestTag: "v1.10.0",
-		files: map[string]string{
-			"v1.10.0:version.txt": "1.86.0",
-			"master:version.txt":  "1.86.0",
-		},
-		prs: map[string]*PR{},
-	}
-	fc.onDispatch = func(wf string) (int64, error) {
-		fc.prs["chore/generate-protos-1.87.0->master"] = &PR{Number: 10, HeadSHA: strings.Repeat("1", 40)}
-		return 2001, nil
-	}
-	fc.onMerge = func(pr *PR, _ []string) (string, error) {
-		switch pr.Number {
-		case 10:
-			fc.files["master:version.txt"] = "1.87.0"
-			fc.goModReqs = map[string]map[string]string{
-				"master:go.mod": {"github.com/arisu-archive/arona-flatbuffers": "v0.14.0"},
-			}
-			fc.releasePR = &PR{Number: 11, HeadSHA: strings.Repeat("2", 40)}
-			return bumpMergeSHA, nil
-		case 11:
-			return relMergeSHA, nil
-		default:
-			return "", fmt.Errorf("unexpected PR #%d", pr.Number)
-		}
-	}
-	fc.onVerifyTag = func(mergeSHA string) (string, error) {
-		if mergeSHA != relMergeSHA {
-			return "", fmt.Errorf("verified wrong sha %s", mergeSHA)
-		}
-		fc.files["v1.11.0:version.txt"] = "1.87.0"
-		fc.goModReqs["v1.11.0:go.mod"] = map[string]string{
-			"github.com/arisu-archive/arona-flatbuffers": "v0.14.0",
-		}
-		return "v1.11.0", nil
-	}
-
-	tag, err := RunProtos(fc, "arona", "1.87.0", "v0.14.0", "chore/generate-protos-1.87.0")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if tag != "v1.11.0" {
-		t.Fatalf("got tag %q, want v1.11.0", tag)
-	}
-	if len(fc.mergedPRs) != 2 || fc.mergedPRs[0] != 10 || fc.mergedPRs[1] != 11 {
-		t.Fatalf("expected merges [10 11], got %v", fc.mergedPRs)
-	}
-	wantPush := []string{
-		"release-please.yml@" + bumpMergeSHA + ":true",
-		"release-please.yml@" + relMergeSHA + ":true",
-	}
-	if !slices.Equal(fc.watchedPush, wantPush) {
-		t.Fatalf("watchedPush=%v, want %v", fc.watchedPush, wantPush)
-	}
-}
-
-func TestRunBumpAndReleaseRejectsMismatchedReleasedTag(t *testing.T) {
-	noSleep(t)
-	relMergeSHA := strings.Repeat("c", 40)
-	fc := &fakeClient{
-		latestTag: "v1.10.0",
-		files: map[string]string{
-			"v1.10.0:version.txt": "1.86.0",
-			"master:version.txt":  "1.87.0",
-			"v1.11.0:version.txt": "1.87.0",
-		},
-		goModReqs: map[string]map[string]string{
-			"master:go.mod":  {"github.com/arisu-archive/arona-flatbuffers": "v0.14.0"},
-			"v1.11.0:go.mod": {"github.com/arisu-archive/arona-flatbuffers": "v0.13.0"},
-		},
-		releasePR: &PR{Number: 12, HeadSHA: strings.Repeat("2", 40)},
-		onMerge:   func(*PR, []string) (string, error) { return relMergeSHA, nil },
-		onVerifyTag: func(string) (string, error) {
-			return "v1.11.0", nil
-		},
-	}
-
-	_, err := RunProtos(fc, "arona", "1.87.0", "v0.14.0", "chore/generate-protos-1.87.0")
-	if err == nil || !strings.Contains(err.Error(), "does not satisfy target check") {
-		t.Fatalf("expected released tag content mismatch error, got %v", err)
-	}
-}
-
-func TestParseGoModRequires(t *testing.T) {
-	sample := "module github.com/arisu-archive/go-arona\r\n\r\n" +
-		"go 1.25.0\r\n\r\n" +
-		"require github.com/arisu-archive/arona-flatbuffers v0.14.0\r\n\r\n" +
-		"require (\r\n" +
-		"\tgithub.com/arisu-archive/arona-protos v1.11.0\r\n" +
-		"\tgithub.com/arisu-archive/protocol-encoder-go/v2 v2.7.0 // indirect\r\n" +
-		")\r\n"
-
-	reqs, err := ParseGoModRequires(sample)
-	if err != nil {
-		t.Fatalf("ParseGoModRequires failed: %v", err)
-	}
-	want := map[string]string{
-		"github.com/arisu-archive/arona-flatbuffers":      "v0.14.0",
-		"github.com/arisu-archive/arona-protos":           "v1.11.0",
-		"github.com/arisu-archive/protocol-encoder-go/v2": "v2.7.0",
-	}
-	for mod, ver := range want {
-		if reqs[mod] != ver {
-			t.Errorf("module %s: got %q, want %q", mod, reqs[mod], ver)
-		}
-	}
-}
-
-func TestGHClientFindPROrphanAndMissing(t *testing.T) {
-	noSleep(t)
-	newGH := func(branchErr error, branchStderr string) *GHClient {
-		return &GHClient{
-			Repo: "arisu-archive/test",
-			runGH: func(args ...string) (string, string, error) {
-				if args[0] == "pr" {
-					return "[]", "", nil
-				}
-				return "", branchStderr, branchErr
-			},
-		}
-	}
-
-	if _, err := newGH(nil, "").FindPR("chore/orphan", "master"); err == nil || !strings.Contains(err.Error(), "orphan branch") {
-		t.Fatalf("expected orphan branch error, got %v", err)
-	}
-	pr, err := newGH(errors.New("exit 1"), "gh: Not Found (HTTP 404)").FindPR("chore/absent", "master")
-	if err != nil || pr != nil {
-		t.Fatalf("expected (nil, nil) on 404 branch, got (%v, %v)", pr, err)
-	}
-}
-
-func TestGHClientVerifyReleasePeelsAnnotatedTagWithRetry(t *testing.T) {
-	noSleep(t)
-	mergeSHA := strings.Repeat("e", 40)
-	tagObjSHA := strings.Repeat("f", 40)
-	tagAttempts := 0
-
-	gh := &GHClient{
-		Repo: "arisu-archive/test",
-		runGH: func(args ...string) (string, string, error) {
-			ep := args[1]
-			switch {
-			case strings.Contains(ep, "contents/.release-please-manifest.json"):
-				return `{"." : "1.2.3"}`, "", nil
-			case strings.Contains(ep, "releases/tags/v1.2.3"):
-				return `{"tag_name":"v1.2.3"}`, "", nil
-			case strings.Contains(ep, "git/ref/tags/v1.2.3"):
-				return fmt.Sprintf(`{"object":{"type":"tag","sha":%q}}`, tagObjSHA), "", nil
-			case strings.Contains(ep, "git/tags/"+tagObjSHA):
-				tagAttempts++
-				if tagAttempts == 1 {
-					return "", "gh: Not Found (HTTP 404)", errors.New("exit 1")
-				}
-				return fmt.Sprintf(`{"object":{"sha":%q}}`, mergeSHA), "", nil
-			default:
-				return "", "", fmt.Errorf("unexpected endpoint %s", ep)
-			}
-		},
-	}
-
-	tag, err := gh.VerifyReleaseForMerge(mergeSHA)
-	if err != nil || tag != "v1.2.3" || tagAttempts != 2 {
-		t.Fatalf("got (%q, %v) attempts=%d, want (v1.2.3, nil) attempts=2", tag, err, tagAttempts)
-	}
-}
-
-func TestRunDAOBothClientsHappyPath(t *testing.T) {
-	noSleep(t)
-	cases := []struct {
-		name       string
-		client     string
-		oldVer     string
-		newVer     string
-		oldFB      string
-		newFB      string
-		branch     string
-		oldRelease string
-		newRelease string
-	}{
-		{
-			name:       "plana JP",
-			client:     "plana",
-			oldVer:     "1.74.470000",
-			newVer:     "1.75.479435",
-			oldFB:      "v0.19.0",
-			newFB:      "v0.20.0",
-			branch:     "feat/generate-dao-1.75.479435",
-			oldRelease: "v1.1.0",
-			newRelease: "v1.2.3",
-		},
-		{
-			name:       "arona Global",
-			client:     "arona",
-			oldVer:     "1.95.480000",
-			newVer:     "1.96.484093",
-			oldFB:      "v0.14.0",
-			newFB:      "v0.15.0",
-			branch:     "chore/generate-dao-1.96.484093",
-			oldRelease: "v2.2.0",
-			newRelease: "v2.3.4",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fbMod := "github.com/arisu-archive/" + tc.client + "-flatbuffers"
-			bumpMergeSHA := strings.Repeat("a", 40)
-			relMergeSHA := strings.Repeat("b", 40)
-
-			fc := &fakeClient{
-				latestTag: tc.oldRelease,
-				files: map[string]string{
-					tc.oldRelease + ":version.txt": tc.oldVer,
-					"master:version.txt":           tc.oldVer,
-				},
-				goModReqs: map[string]map[string]string{
-					tc.oldRelease + ":go.mod": {fbMod: tc.oldFB},
-					"master:go.mod":           {fbMod: tc.oldFB},
-				},
-				prs: map[string]*PR{},
-			}
-			fc.onDispatch = func(wf string) (int64, error) {
-				fc.prs[tc.branch+"->master"] = &PR{Number: 20, HeadSHA: strings.Repeat("1", 40)}
-				return 3001, nil
-			}
-			fc.onMerge = func(pr *PR, _ []string) (string, error) {
-				switch pr.Number {
-				case 20:
-					fc.files["master:version.txt"] = tc.newVer
-					fc.goModReqs["master:go.mod"] = map[string]string{fbMod: tc.newFB}
-					fc.releasePR = &PR{Number: 21, HeadSHA: strings.Repeat("2", 40)}
-					return bumpMergeSHA, nil
-				case 21:
-					return relMergeSHA, nil
-				default:
-					return "", fmt.Errorf("unexpected PR #%d", pr.Number)
-				}
-			}
-			fc.onVerifyTag = func(mergeSHA string) (string, error) {
-				if mergeSHA != relMergeSHA {
-					return "", fmt.Errorf("verified wrong sha %s", mergeSHA)
-				}
-				fc.files[tc.newRelease+":version.txt"] = tc.newVer
-				fc.goModReqs[tc.newRelease+":go.mod"] = map[string]string{fbMod: tc.newFB}
-				return tc.newRelease, nil
-			}
-
-			tag, err := RunDAO(fc, tc.client, tc.newVer, tc.newFB, tc.branch)
-			if err != nil {
-				t.Fatalf("RunDAO failed: %v", err)
-			}
-			if tag != tc.newRelease {
-				t.Fatalf("got tag %q, want %q", tag, tc.newRelease)
-			}
-			if len(fc.dispatchCalls) != 1 || fc.dispatchCalls[0].workflow != "generate.yml" {
-				t.Fatalf("unexpected dispatches: %+v", fc.dispatchCalls)
-			}
-			wantInputs := map[string]string{"version": tc.newVer, "flatbuffers_version": tc.newFB}
-			if !maps.Equal(fc.dispatchCalls[0].inputs, wantInputs) {
-				t.Fatalf("dispatch inputs=%v, want %v", fc.dispatchCalls[0].inputs, wantInputs)
-			}
-			wantPRLookup := []string{tc.branch + "->master"}
-			if !slices.Equal(fc.prLookups, wantPRLookup) {
-				t.Fatalf("prLookups=%v, want %v", fc.prLookups, wantPRLookup)
-			}
-			if !slices.Equal(fc.mergedPRs, []int{20, 21}) {
-				t.Fatalf("mergedPRs=%v, want [20 21]", fc.mergedPRs)
-			}
-			for i, checks := range fc.mergeChecks {
-				if !slices.Equal(checks, []string{"verify"}) {
-					t.Fatalf("mergeChecks[%d]=%v, want [verify]", i, checks)
-				}
-			}
-			wantPush := []string{
-				"release-please.yml@" + bumpMergeSHA + ":true",
-				"release-please.yml@" + relMergeSHA + ":true",
-			}
-			if !slices.Equal(fc.watchedPush, wantPush) {
-				t.Fatalf("watchedPush=%v, want %v", fc.watchedPush, wantPush)
-			}
-		})
-	}
-}
-
-func TestSameAPKVersionPropagatesThroughDAOAndAssetsDumper(t *testing.T) {
-	noSleep(t)
-	cases := []struct {
-		name           string
-		client         string
-		sameAPKVer     string
-		oldFB          string
-		correctedFB    string
-		oldDAO         string
-		newDAO         string
-		daoBranch      string
-		dumperPRBranch string
-	}{
-		{
-			name:           "plana same APK version corrected flatbuffers",
-			client:         "plana",
-			sameAPKVer:     "1.75.479435",
-			oldFB:          "v0.20.0",
-			correctedFB:    "v0.20.1",
-			oldDAO:         "v1.3.0",
-			newDAO:         "v1.3.1",
-			daoBranch:      "feat/generate-dao-1.75.479435",
-			dumperPRBranch: "chore/bump-plana-deps-v0.20.1-v1.3.1",
-		},
-		{
-			name:           "arona same APK version corrected flatbuffers",
-			client:         "arona",
-			sameAPKVer:     "1.96.484093",
-			oldFB:          "v0.15.0",
-			correctedFB:    "v0.15.1",
-			oldDAO:         "v1.4.0",
-			newDAO:         "v1.4.1",
-			daoBranch:      "chore/generate-dao-1.96.484093",
-			dumperPRBranch: "chore/bump-arona-deps-v0.15.1-v1.4.1",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fbMod := "github.com/arisu-archive/" + tc.client + "-flatbuffers"
-			daoMod := "github.com/arisu-archive/" + tc.client + "-dao"
-
-			daoBumpSHA := strings.Repeat("a", 40)
-			daoRelSHA := strings.Repeat("b", 40)
-			daoClient := &fakeClient{
-				latestTag: tc.oldDAO,
-				files: map[string]string{
-					tc.oldDAO + ":version.txt": tc.sameAPKVer,
-					"master:version.txt":       tc.sameAPKVer,
-				},
-				goModReqs: map[string]map[string]string{
-					tc.oldDAO + ":go.mod": {fbMod: tc.oldFB},
-					"master:go.mod":       {fbMod: tc.oldFB},
-				},
-				prs: map[string]*PR{},
-			}
-			daoClient.onDispatch = func(wf string) (int64, error) {
-				daoClient.prs[tc.daoBranch+"->master"] = &PR{Number: 30, HeadSHA: strings.Repeat("3", 40)}
-				return 4001, nil
-			}
-			daoClient.onMerge = func(pr *PR, _ []string) (string, error) {
-				if pr.Number == 30 {
-					daoClient.goModReqs["master:go.mod"] = map[string]string{fbMod: tc.correctedFB}
-					daoClient.releasePR = &PR{Number: 31, HeadSHA: strings.Repeat("4", 40)}
-					return daoBumpSHA, nil
-				}
-				return daoRelSHA, nil
-			}
-			daoClient.onVerifyTag = func(mergeSHA string) (string, error) {
-				daoClient.files[tc.newDAO+":version.txt"] = tc.sameAPKVer
-				daoClient.goModReqs[tc.newDAO+":go.mod"] = map[string]string{fbMod: tc.correctedFB}
-				return tc.newDAO, nil
-			}
-
-			releasedDAO, err := RunDAO(daoClient, tc.client, tc.sameAPKVer, tc.correctedFB, tc.daoBranch)
-			if err != nil {
-				t.Fatalf("RunDAO failed: %v", err)
-			}
-			if releasedDAO != tc.newDAO {
-				t.Fatalf("got releasedDAO %q, want %q", releasedDAO, tc.newDAO)
-			}
-
-			dumperMergeSHA := strings.Repeat("d", 40)
-			dumperClient := &fakeClient{
-				goModReqs: map[string]map[string]string{
-					"master:go.mod": {fbMod: tc.oldFB, daoMod: tc.oldDAO},
-				},
-				prs: map[string]*PR{},
-			}
-			dumperClient.onDispatch = func(wf string) (int64, error) {
-				dumperClient.prs[tc.dumperPRBranch+"->master"] = &PR{Number: 40, HeadSHA: strings.Repeat("5", 40)}
-				return 5001, nil
-			}
-			dumperClient.onMerge = func(pr *PR, _ []string) (string, error) {
-				dumperClient.goModReqs[dumperMergeSHA+":go.mod"] = map[string]string{
-					fbMod:  tc.correctedFB,
-					daoMod: releasedDAO,
-				}
-				return dumperMergeSHA, nil
-			}
-
-			gotSHA, err := RunAssetsDumper(dumperClient, tc.client, tc.correctedFB, releasedDAO)
-			if err != nil {
-				t.Fatalf("RunAssetsDumper failed: %v", err)
-			}
-			if gotSHA != dumperMergeSHA {
-				t.Fatalf("got sha %q, want %q", gotSHA, dumperMergeSHA)
-			}
-			wantInputs := map[string]string{
-				"region":              tc.client,
-				"flatbuffers_version": tc.correctedFB,
-				"dao_version":         releasedDAO,
-			}
-			if len(dumperClient.dispatchCalls) != 1 || dumperClient.dispatchCalls[0].workflow != "bump.yml" || !maps.Equal(dumperClient.dispatchCalls[0].inputs, wantInputs) {
-				t.Fatalf("unexpected dumper dispatch: %+v", dumperClient.dispatchCalls)
-			}
-			if !slices.Equal(dumperClient.prLookups, []string{tc.dumperPRBranch + "->master"}) {
-				t.Fatalf("prLookups=%v, want [%s->master]", dumperClient.prLookups, tc.dumperPRBranch)
-			}
-		})
-	}
-}
-
-func TestRunDAOIdempotentWhenLatestMatches(t *testing.T) {
-	noSleep(t)
-	for _, tc := range []struct {
-		client, ver, fbTag, branch, tag string
-	}{
-		{"plana", "1.75.479435", "v0.20.0", "feat/generate-dao-1.75.479435", "v1.2.0"},
-		{"arona", "1.96.484093", "v0.15.0", "chore/generate-dao-1.96.484093", "v1.5.0"},
-	} {
-		t.Run(tc.client, func(t *testing.T) {
-			fbMod := "github.com/arisu-archive/" + tc.client + "-flatbuffers"
-			fc := &fakeClient{
-				latestTag: tc.tag,
-				files:     map[string]string{tc.tag + ":version.txt": tc.ver + "\n"},
-				goModReqs: map[string]map[string]string{tc.tag + ":go.mod": {fbMod: tc.fbTag}},
-				releasePR: &PR{Number: 99, HeadSHA: strings.Repeat("9", 40)},
-			}
-			got, err := RunDAO(fc, tc.client, tc.ver, tc.fbTag, tc.branch)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if got != tc.tag {
-				t.Fatalf("got %q, want %q", got, tc.tag)
-			}
-			if len(fc.dispatches) != 0 || len(fc.mergedPRs) != 0 {
-				t.Fatalf("expected zero writes, got dispatches=%v merges=%v", fc.dispatches, fc.mergedPRs)
-			}
-		})
-	}
-}
-
-func TestRunDAONegativeControls(t *testing.T) {
-	noSleep(t)
-
-	t.Run("missing or invalid inputs fail before any client call", func(t *testing.T) {
-		badCases := []struct {
-			name, client, ver, fbTag, branch string
-		}{
-			{"empty fbTag", "plana", "1.75.479435", "", "feat/generate-dao-1.75.479435"},
-			{"non-semver fbTag", "arona", "1.96.484093", "latest", "chore/generate-dao-1.96.484093"},
-			{"empty version", "plana", "", "v0.20.0", "feat/generate-dao-1.75.479435"},
-			{"empty branch", "arona", "1.96.484093", "v0.15.0", ""},
-			{"invalid client", "unknown", "1.75.479435", "v0.20.0", "feat/generate-dao-1.75.479435"},
-		}
-		for _, tc := range badCases {
-			t.Run(tc.name, func(t *testing.T) {
-				fc := &fakeClient{}
-				if _, err := RunDAO(fc, tc.client, tc.ver, tc.fbTag, tc.branch); err == nil {
-					t.Fatalf("expected error for %s", tc.name)
-				}
-				if len(fc.dispatches) != 0 || len(fc.mergedPRs) != 0 || fc.goModReads != 0 {
-					t.Fatalf("expected zero client activity, got dispatches=%v merges=%v reads=%d", fc.dispatches, fc.mergedPRs, fc.goModReads)
-				}
-			})
+		if len(fcDL.mergedPRNums) != 0 {
+			t.Fatalf("must not merge after failed download, merged=%v", fcDL.mergedPRNums)
 		}
 	})
 
-	t.Run("unreleased repo never infers planned v1.0.0 tag", func(t *testing.T) {
+	t.Run("japan resume skips asset extraction when already published while still updating key-tool", func(t *testing.T) {
+		cat := catalogForFixture(t, "bluearchive-data", true)
+		wantKTInputs := map[string]string{"key_tool": "plana", "version": "v2.0.0"}
+		ktWF, err := cat.ResolveDispatch(DispatchRequest{
+			Stage:  "data-key-tool",
+			Inputs: wantKTInputs,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		fc := &fakeClient{
-			latestTag: "",
-			files:     map[string]string{"master:version.txt": "1.75.479435"},
-			goModReqs: map[string]map[string]string{
-				"master:go.mod": {"github.com/arisu-archive/plana-flatbuffers": "v0.20.0"},
-			},
-			releasePR: nil,
-		}
-		if _, err := RunDAO(fc, "plana", "1.75.479435", "v0.20.0", "feat/generate-dao-1.75.479435"); err == nil || !strings.Contains(err.Error(), "no release PR found") {
-			t.Fatalf("expected missing release error, got %v", err)
-		}
-	})
-
-	t.Run("released tag with stale flatbuffers rejected", func(t *testing.T) {
-		relMergeSHA := strings.Repeat("e", 40)
-		fc := &fakeClient{
-			latestTag: "v1.0.0",
+			catalog: cat,
 			files: map[string]string{
-				"v1.0.0:version.txt": "1.74.0",
-				"master:version.txt": "1.75.479435",
-				"v1.1.0:version.txt": "1.75.479435",
-			},
-			goModReqs: map[string]map[string]string{
-				"master:go.mod": {"github.com/arisu-archive/plana-flatbuffers": "v0.20.0"},
-				"v1.1.0:go.mod": {"github.com/arisu-archive/plana-flatbuffers": "v0.19.0"},
-			},
-			releasePR:   &PR{Number: 15, HeadSHA: strings.Repeat("2", 40)},
-			onMerge:     func(*PR, []string) (string, error) { return relMergeSHA, nil },
-			onVerifyTag: func(string) (string, error) { return "v1.1.0", nil },
-		}
-		if _, err := RunDAO(fc, "plana", "1.75.479435", "v0.20.0", "feat/generate-dao-1.75.479435"); err == nil || !strings.Contains(err.Error(), "does not satisfy target check") {
-			t.Fatalf("expected target mismatch error, got %v", err)
-		}
-	})
-
-	t.Run("orphan branch stops DAO stage", func(t *testing.T) {
-		fc := &fakeClient{
-			latestTag: "v1.0.0",
-			files:     map[string]string{"v1.0.0:version.txt": "1.95.0", "master:version.txt": "1.95.0"},
-			prErr: map[string]error{
-				"chore/generate-dao-1.96.484093->master": errors.New("orphan branch chore/generate-dao-1.96.484093 exists without an open PR"),
-			},
-		}
-		if _, err := RunDAO(fc, "arona", "1.96.484093", "v0.15.0", "chore/generate-dao-1.96.484093"); err == nil || !strings.Contains(err.Error(), "orphan branch") {
-			t.Fatalf("expected orphan branch error, got %v", err)
-		}
-		if len(fc.mergedPRs) != 0 {
-			t.Fatalf("expected zero merges, got %v", fc.mergedPRs)
-		}
-	})
-
-	t.Run("failed verify check aborts before release PR", func(t *testing.T) {
-		fc := &fakeClient{
-			latestTag: "v1.0.0",
-			files:     map[string]string{"v1.0.0:version.txt": "1.95.0", "master:version.txt": "1.95.0"},
-			prs:       map[string]*PR{},
-			releasePR: &PR{Number: 99, HeadSHA: strings.Repeat("9", 40)},
-		}
-		fc.onDispatch = func(string) (int64, error) {
-			fc.prs["chore/generate-dao-1.96.484093->master"] = &PR{Number: 16, HeadSHA: strings.Repeat("6", 40)}
-			return 6001, nil
-		}
-		fc.onMerge = func(pr *PR, req []string) (string, error) {
-			if !slices.Equal(req, []string{"verify"}) {
-				t.Errorf("unexpected required checks %v", req)
-			}
-			return "", errors.New(`required check "verify" concluded failure`)
-		}
-		if _, err := RunDAO(fc, "arona", "1.96.484093", "v0.15.0", "chore/generate-dao-1.96.484093"); err == nil || !strings.Contains(err.Error(), "verify") {
-			t.Fatalf("expected verify failure error, got %v", err)
-		}
-		if !slices.Equal(fc.mergedPRs, []int{16}) {
-			t.Fatalf("must stop after failed generate PR merge, merged=%v", fc.mergedPRs)
-		}
-	})
-}
-
-func TestRunAssetsDumperBothClientsAndCombinations(t *testing.T) {
-	noSleep(t)
-	cases := []struct {
-		name           string
-		client         string
-		masterFB       string
-		masterDAO      string
-		targetFB       string
-		targetDAO      string
-		expectedBranch string
-	}{
-		{
-			name:           "plana both upgraded",
-			client:         "plana",
-			masterFB:       "v0.19.0",
-			masterDAO:      "v1.0.0",
-			targetFB:       "v0.20.0",
-			targetDAO:      "v1.1.0",
-			expectedBranch: "chore/bump-plana-deps-v0.20.0-v1.1.0",
-		},
-		{
-			name:           "plana same flatbuffers new dao cannot be suppressed",
-			client:         "plana",
-			masterFB:       "v0.20.0",
-			masterDAO:      "v1.0.0",
-			targetFB:       "v0.20.0",
-			targetDAO:      "v1.1.0",
-			expectedBranch: "chore/bump-plana-deps-v0.20.0-v1.1.0",
-		},
-		{
-			name:           "plana new flatbuffers same dao",
-			client:         "plana",
-			masterFB:       "v0.19.0",
-			masterDAO:      "v1.1.0",
-			targetFB:       "v0.20.0",
-			targetDAO:      "v1.1.0",
-			expectedBranch: "chore/bump-plana-deps-v0.20.0-v1.1.0",
-		},
-		{
-			name:           "arona both upgraded",
-			client:         "arona",
-			masterFB:       "v0.14.0",
-			masterDAO:      "v1.2.0",
-			targetFB:       "v0.15.0",
-			targetDAO:      "v1.3.0",
-			expectedBranch: "chore/bump-arona-deps-v0.15.0-v1.3.0",
-		},
-		{
-			name:           "arona same flatbuffers new dao cannot be suppressed",
-			client:         "arona",
-			masterFB:       "v0.15.0",
-			masterDAO:      "v1.2.0",
-			targetFB:       "v0.15.0",
-			targetDAO:      "v1.3.0",
-			expectedBranch: "chore/bump-arona-deps-v0.15.0-v1.3.0",
-		},
-		{
-			name:           "arona new flatbuffers same dao",
-			client:         "arona",
-			masterFB:       "v0.14.0",
-			masterDAO:      "v1.3.0",
-			targetFB:       "v0.15.0",
-			targetDAO:      "v1.3.0",
-			expectedBranch: "chore/bump-arona-deps-v0.15.0-v1.3.0",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fbMod := "github.com/arisu-archive/" + tc.client + "-flatbuffers"
-			daoMod := "github.com/arisu-archive/" + tc.client + "-dao"
-			mergeSHA := strings.Repeat("c", 40)
-
-			fc := &fakeClient{
-				goModReqs: map[string]map[string]string{
-					"master:go.mod": {fbMod: tc.masterFB, daoMod: tc.masterDAO},
-				},
-				prs: map[string]*PR{},
-			}
-			fc.onDispatch = func(wf string) (int64, error) {
-				fc.prs[tc.expectedBranch+"->master"] = &PR{Number: 70, HeadSHA: strings.Repeat("7", 40)}
-				return 7001, nil
-			}
-			fc.onMerge = func(pr *PR, _ []string) (string, error) {
-				fc.goModReqs[mergeSHA+":go.mod"] = map[string]string{
-					fbMod:  tc.targetFB,
-					daoMod: tc.targetDAO,
-				}
-				return mergeSHA, nil
-			}
-
-			gotSHA, err := RunAssetsDumper(fc, tc.client, tc.targetFB, tc.targetDAO)
-			if err != nil {
-				t.Fatalf("RunAssetsDumper failed: %v", err)
-			}
-			if gotSHA != mergeSHA {
-				t.Fatalf("got sha %q, want %q", gotSHA, mergeSHA)
-			}
-			if len(fc.dispatchCalls) != 1 || fc.dispatchCalls[0].workflow != "bump.yml" {
-				t.Fatalf("unexpected dispatches: %+v", fc.dispatchCalls)
-			}
-			wantInputs := map[string]string{
-				"region":              tc.client,
-				"flatbuffers_version": tc.targetFB,
-				"dao_version":         tc.targetDAO,
-			}
-			if !maps.Equal(fc.dispatchCalls[0].inputs, wantInputs) {
-				t.Fatalf("dispatch inputs=%v, want %v", fc.dispatchCalls[0].inputs, wantInputs)
-			}
-			if !slices.Equal(fc.prLookups, []string{tc.expectedBranch + "->master"}) {
-				t.Fatalf("prLookups=%v, want [%s->master]", fc.prLookups, tc.expectedBranch)
-			}
-			if !slices.Equal(fc.mergedPRs, []int{70}) {
-				t.Fatalf("mergedPRs=%v, want [70]", fc.mergedPRs)
-			}
-			wantChecks := []string{"Run Tests", "Code Quality"}
-			if len(fc.mergeChecks) != 1 || !slices.Equal(fc.mergeChecks[0], wantChecks) {
-				t.Fatalf("mergeChecks=%v, want [%v]", fc.mergeChecks, wantChecks)
-			}
-		})
-	}
-}
-
-func TestRunAssetsDumperIdempotentWhenBothMatch(t *testing.T) {
-	noSleep(t)
-	for _, tc := range []struct {
-		client, fbTag, daoTag string
-	}{
-		{"plana", "v0.20.0", "v1.1.0"},
-		{"arona", "v0.15.0", "v1.3.0"},
-	} {
-		t.Run(tc.client, func(t *testing.T) {
-			fbMod := "github.com/arisu-archive/" + tc.client + "-flatbuffers"
-			daoMod := "github.com/arisu-archive/" + tc.client + "-dao"
-			headSHA := strings.Repeat("f", 40)
-
-			fc := &fakeClient{
-				headSHA: headSHA,
-				goModReqs: map[string]map[string]string{
-					"master:go.mod":     {fbMod: tc.fbTag, daoMod: tc.daoTag},
-					headSHA + ":go.mod": {fbMod: tc.fbTag, daoMod: tc.daoTag},
-				},
-			}
-
-			gotSHA, err := RunAssetsDumper(fc, tc.client, tc.fbTag, tc.daoTag)
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if gotSHA != headSHA {
-				t.Fatalf("got sha %q, want %q", gotSHA, headSHA)
-			}
-			if len(fc.dispatches) != 0 || len(fc.prLookups) != 0 || len(fc.mergedPRs) != 0 {
-				t.Fatalf("expected zero writes, got dispatches=%v lookups=%v merges=%v", fc.dispatches, fc.prLookups, fc.mergedPRs)
-			}
-		})
-	}
-}
-
-func TestRunAssetsDumperNegativeControls(t *testing.T) {
-	noSleep(t)
-
-	t.Run("missing or invalid inputs reject before any read or dispatch", func(t *testing.T) {
-		badCases := []struct {
-			name, client, fbTag, daoTag string
-		}{
-			{"missing daoTag", "plana", "v0.20.0", ""},
-			{"missing fbTag", "arona", "", "v1.2.0"},
-			{"non-semver daoTag", "plana", "v0.20.0", "latest"},
-			{"non-semver fbTag", "arona", "0.15.0", "v1.2.0"},
-			{"all region rejected", "all", "v0.20.0", "v1.2.0"},
-			{"empty client", "", "v0.20.0", "v1.2.0"},
-		}
-		for _, tc := range badCases {
-			t.Run(tc.name, func(t *testing.T) {
-				fc := &fakeClient{}
-				if _, err := RunAssetsDumper(fc, tc.client, tc.fbTag, tc.daoTag); err == nil {
-					t.Fatalf("expected error for %s", tc.name)
-				}
-				if len(fc.dispatches) != 0 || len(fc.mergedPRs) != 0 || fc.goModReads != 0 {
-					t.Fatalf("expected zero client activity, got dispatches=%v merges=%v reads=%d", fc.dispatches, fc.mergedPRs, fc.goModReads)
-				}
-			})
-		}
-	})
-
-	t.Run("missing dao module in master go.mod triggers dispatch", func(t *testing.T) {
-		mergeSHA := strings.Repeat("a", 40)
-		fc := &fakeClient{
-			goModReqs: map[string]map[string]string{
-				"master:go.mod": {"github.com/arisu-archive/plana-flatbuffers": "v0.20.0"},
+				"master:japan.txt":           ver + "-r100\n",
+				"master:key-tools/plana.txt": "v1.5.7\n",
 			},
 			prs: map[string]*PR{},
 		}
-		fc.onDispatch = func(string) (int64, error) {
-			fc.prs["chore/bump-plana-deps-v0.20.0-v1.1.0->master"] = &PR{Number: 80, HeadSHA: strings.Repeat("8", 40)}
-			return 8001, nil
-		}
-		fc.onMerge = func(*PR, []string) (string, error) {
-			fc.goModReqs[mergeSHA+":go.mod"] = map[string]string{
-				"github.com/arisu-archive/plana-flatbuffers": "v0.20.0",
-				"github.com/arisu-archive/plana-dao":         "v1.1.0",
+		fc.onDispatch = func(wfID int64, _ string, _ map[string]string) (int64, error) {
+			if wfID == ktWF.ID {
+				fc.prs["chore/bump-plana-key-tool-v2.0.0->master"] = &PR{Number: 201, HeadSHA: strings.Repeat("4", 40)}
 			}
-			return mergeSHA, nil
+			return 3001, nil
 		}
-		got, err := RunAssetsDumper(fc, "plana", "v0.20.0", "v1.1.0")
-		if err != nil || got != mergeSHA || len(fc.dispatches) != 1 {
-			t.Fatalf("got (%q, %v) dispatches=%v, want (%q, nil) dispatches=[bump.yml]", got, err, fc.dispatches, mergeSHA)
+
+		if err := ResumeData(fc, "plana", "japan", ver, "v2.0.0", adSHA, t.TempDir()); err != nil {
+			t.Fatalf("ResumeData failed: %v", err)
+		}
+		if len(fc.dispatchCalls) != 1 || fc.dispatchCalls[0].workflowID != ktWF.ID || !maps.Equal(fc.dispatchCalls[0].inputs, wantKTInputs) {
+			t.Fatalf("expected only key-tool dispatch (%d, %v), got %+v", ktWF.ID, wantKTInputs, fc.dispatchCalls)
+		}
+		if !slices.Equal(fc.mergedPRNums, []int{201}) {
+			t.Fatalf("expected only key-tool PR #201 merged, got %v", fc.mergedPRNums)
 		}
 	})
 
-	t.Run("final SHA missing dao pin fails verification", func(t *testing.T) {
-		mergeSHA := strings.Repeat("a", 40)
+	t.Run("japan resume skips both extraction and key-tool when both are up to date", func(t *testing.T) {
 		fc := &fakeClient{
-			goModReqs: map[string]map[string]string{
-				"master:go.mod": {
-					"github.com/arisu-archive/arona-flatbuffers": "v0.14.0",
-					"github.com/arisu-archive/arona-dao":         "v1.0.0",
-				},
-			},
-			prs: map[string]*PR{
-				"chore/bump-arona-deps-v0.15.0-v1.1.0->master": {Number: 81, HeadSHA: strings.Repeat("8", 40)},
+			catalog: catalogForFixture(t, "bluearchive-data", true),
+			files: map[string]string{
+				"master:japan.txt":           ver + "-r100\n",
+				"master:key-tools/plana.txt": "v2.0.0\n",
 			},
 		}
-		fc.onMerge = func(*PR, []string) (string, error) {
-			fc.goModReqs[mergeSHA+":go.mod"] = map[string]string{
-				"github.com/arisu-archive/arona-flatbuffers": "v0.15.0",
-				"github.com/arisu-archive/arona-dao":         "v1.0.0",
-			}
-			return mergeSHA, nil
+		if err := ResumeData(fc, "plana", "japan", ver, "v2.0.0", adSHA, t.TempDir()); err != nil {
+			t.Fatalf("ResumeData failed: %v", err)
 		}
-		if _, err := RunAssetsDumper(fc, "arona", "v0.15.0", "v1.1.0"); err == nil || !strings.Contains(err.Error(), "arona-dao v1.1.0") {
-			t.Fatalf("expected dao pin verification error, got %v", err)
-		}
-	})
-
-	t.Run("final SHA stale flatbuffers pin fails verification", func(t *testing.T) {
-		mergeSHA := strings.Repeat("a", 40)
-		fc := &fakeClient{
-			goModReqs: map[string]map[string]string{
-				"master:go.mod": {
-					"github.com/arisu-archive/plana-flatbuffers": "v0.19.0",
-					"github.com/arisu-archive/plana-dao":         "v1.0.0",
-				},
-			},
-			prs: map[string]*PR{
-				"chore/bump-plana-deps-v0.20.0-v1.1.0->master": {Number: 82, HeadSHA: strings.Repeat("8", 40)},
-			},
-		}
-		fc.onMerge = func(*PR, []string) (string, error) {
-			fc.goModReqs[mergeSHA+":go.mod"] = map[string]string{
-				"github.com/arisu-archive/plana-flatbuffers": "v0.19.0",
-				"github.com/arisu-archive/plana-dao":         "v1.1.0",
-			}
-			return mergeSHA, nil
-		}
-		if _, err := RunAssetsDumper(fc, "plana", "v0.20.0", "v1.1.0"); err == nil || !strings.Contains(err.Error(), "plana-flatbuffers v0.20.0") {
-			t.Fatalf("expected flatbuffers pin verification error, got %v", err)
-		}
-	})
-
-	t.Run("old flatbuffers-only PR branch is ignored", func(t *testing.T) {
-		headSHA := strings.Repeat("b", 40)
-		fc := &fakeClient{
-			headSHA: headSHA,
-			goModReqs: map[string]map[string]string{
-				"master:go.mod": {
-					"github.com/arisu-archive/plana-flatbuffers": "v0.19.0",
-					"github.com/arisu-archive/plana-dao":         "v1.0.0",
-				},
-				headSHA + ":go.mod": {
-					"github.com/arisu-archive/plana-flatbuffers": "v0.19.0",
-					"github.com/arisu-archive/plana-dao":         "v1.0.0",
-				},
-			},
-			prs: map[string]*PR{
-				"chore/bump-plana-flatbuffers-v0.20.0->master": {Number: 83, HeadSHA: strings.Repeat("8", 40)},
-			},
-		}
-		if _, err := RunAssetsDumper(fc, "plana", "v0.20.0", "v1.1.0"); err == nil {
-			t.Fatalf("expected error when only old flatbuffers-only branch exists")
-		}
-		if len(fc.mergedPRs) != 0 {
-			t.Fatalf("must not merge old flatbuffers-only PR, merged=%v", fc.mergedPRs)
-		}
-	})
-
-	t.Run("failed required checks aborts merge", func(t *testing.T) {
-		fc := &fakeClient{
-			goModReqs: map[string]map[string]string{
-				"master:go.mod": {
-					"github.com/arisu-archive/arona-flatbuffers": "v0.14.0",
-					"github.com/arisu-archive/arona-dao":         "v1.0.0",
-				},
-			},
-			prs: map[string]*PR{
-				"chore/bump-arona-deps-v0.15.0-v1.1.0->master": {Number: 84, HeadSHA: strings.Repeat("8", 40)},
-			},
-			onMerge: func(_ *PR, req []string) (string, error) {
-				if !slices.Equal(req, []string{"Run Tests", "Code Quality"}) {
-					t.Errorf("unexpected required checks %v", req)
-				}
-				return "", errors.New(`required check "Code Quality" concluded failure`)
-			},
-		}
-		if _, err := RunAssetsDumper(fc, "arona", "v0.15.0", "v1.1.0"); err == nil || !strings.Contains(err.Error(), "Code Quality") {
-			t.Fatalf("expected Code Quality failure error, got %v", err)
-		}
-	})
-
-	t.Run("orphan branch aborts without merge", func(t *testing.T) {
-		fc := &fakeClient{
-			goModReqs: map[string]map[string]string{
-				"master:go.mod": {
-					"github.com/arisu-archive/plana-flatbuffers": "v0.19.0",
-					"github.com/arisu-archive/plana-dao":         "v1.0.0",
-				},
-			},
-			prErr: map[string]error{
-				"chore/bump-plana-deps-v0.20.0-v1.1.0->master": errors.New("orphan branch chore/bump-plana-deps-v0.20.0-v1.1.0 exists without an open PR"),
-			},
-		}
-		if _, err := RunAssetsDumper(fc, "plana", "v0.20.0", "v1.1.0"); err == nil || !strings.Contains(err.Error(), "orphan branch") {
-			t.Fatalf("expected orphan branch error, got %v", err)
-		}
-		if len(fc.mergedPRs) != 0 {
-			t.Fatalf("expected zero merges, got %v", fc.mergedPRs)
-		}
-	})
-
-	t.Run("master go.mod read error aborts without writes", func(t *testing.T) {
-		fc := &fakeClient{
-			fileErr: map[string]error{"master:go.mod": errors.New("HTTP 503 Service Unavailable")},
-		}
-		if _, err := RunAssetsDumper(fc, "arona", "v0.15.0", "v1.1.0"); err == nil || !strings.Contains(err.Error(), "HTTP 503") {
-			t.Fatalf("expected HTTP 503 error, got %v", err)
-		}
-		if len(fc.dispatches) != 0 || len(fc.mergedPRs) != 0 {
-			t.Fatalf("expected zero writes, got dispatches=%v merges=%v", fc.dispatches, fc.mergedPRs)
-		}
-	})
-}
-
-func TestResumeDataLeavesReleasedVersionAlone(t *testing.T) {
-	const ver = "1.76.488433"
-	for name, tc := range map[string]struct {
-		released   string
-		dispatched int
-	}{
-		"not out yet": {"1.75.479435-r98_a", 1},
-		"already out": {ver + "-r99_b", 0},
-	} {
-		t.Run(name, func(t *testing.T) {
-			fc := &fakeClient{
-				files:       map[string]string{"master:key-tools/plana.txt": "v1.5.7", "master:japan.txt": tc.released},
-				downloadErr: errors.New("stop after dispatch"),
-			}
-			err := ResumeData(fc, "plana", "japan", ver, "v1.5.7", strings.Repeat("d", 40), t.TempDir())
-			if len(fc.dispatches) != tc.dispatched || (err != nil) != (tc.dispatched == 1) {
-				t.Fatalf("dispatches = %v, error = %v, want %d dispatched", fc.dispatches, err, tc.dispatched)
-			}
-		})
-	}
-}
-
-func TestRunCLIMissingRequiredEnvRejectsBeforeDispatch(t *testing.T) {
-	t.Run("usage lists dao stage", func(t *testing.T) {
-		err := run(nil)
-		if err == nil || !strings.Contains(err.Error(), "<flatbuffers|protos|dao|encoder|go-client|assets-dumper|data>") {
-			t.Fatalf("unexpected usage error: %v", err)
-		}
-	})
-
-	t.Run("dao missing FB_TAG", func(t *testing.T) {
-		t.Setenv("TARGET_REPO", "plana-dao")
-		t.Setenv("CLIENT", "plana")
-		t.Setenv("VER", "1.75.479435")
-		t.Setenv("FB_TAG", "")
-		t.Setenv("BRANCH", "feat/generate-dao-1.75.479435")
-		err := run([]string{"dao"})
-		if err == nil || !strings.Contains(err.Error(), "missing required env FB_TAG") {
-			t.Fatalf("expected missing FB_TAG error, got %v", err)
-		}
-	})
-
-	t.Run("assets-dumper missing DAO_TAG", func(t *testing.T) {
-		t.Setenv("TARGET_REPO", "assets-dumper")
-		t.Setenv("CLIENT", "arona")
-		t.Setenv("FB_TAG", "v0.15.0")
-		t.Setenv("DAO_TAG", "")
-		err := run([]string{"assets-dumper"})
-		if err == nil || !strings.Contains(err.Error(), "missing required env DAO_TAG") {
-			t.Fatalf("expected missing DAO_TAG error, got %v", err)
-		}
-	})
-
-	t.Run("assets-dumper missing FB_TAG", func(t *testing.T) {
-		t.Setenv("TARGET_REPO", "assets-dumper")
-		t.Setenv("CLIENT", "plana")
-		t.Setenv("FB_TAG", "")
-		t.Setenv("DAO_TAG", "v1.1.0")
-		err := run([]string{"assets-dumper"})
-		if err == nil || !strings.Contains(err.Error(), "missing required env FB_TAG") {
-			t.Fatalf("expected missing FB_TAG error, got %v", err)
+		if len(fc.dispatchCalls) != 0 || len(fc.mergedPRNums) != 0 {
+			t.Fatalf("expected 0 dispatches and 0 merges, got dispatches=%+v merges=%v", fc.dispatchCalls, fc.mergedPRNums)
 		}
 	})
 }

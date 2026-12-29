@@ -6,7 +6,7 @@ on:
 permissions: {}
 
 env:
-  REPOS: arona-flatbuffers,arona-protos,assets-dumper,bluearchive-data,bluearchive-workflow,go-arona,go-plana,plana-flatbuffers,plana-protos,protocol-encoder-go
+  REPOS: arona-dao,arona-flatbuffers,arona-protos,assets-dumper,bluearchive-data,bluearchive-workflow,go-arona,go-plana,plana-dao,plana-flatbuffers,plana-protos,protocol-encoder-go
 
 jobs:
   doctor:

@@ -43,26 +43,22 @@ func run(args []string) error {
 		return writeOutput("tag", tag)
 
 	case "protos":
-		repo := env.req("TARGET_REPO")
-		client, ver := env.req("CLIENT"), env.req("VER")
-		fbTag, branch := env.req("FB_TAG"), env.req("BRANCH")
+		repo, ver, fbTag, branch := env.req("TARGET_REPO"), env.req("VER"), env.req("FB_TAG"), env.req("BRANCH")
 		if env.err != nil {
 			return env.err
 		}
-		tag, err := RunProtos(NewGHClient(repo), client, ver, fbTag, branch)
+		tag, err := RunProtos(NewGHClient(repo), ver, fbTag, branch)
 		if err != nil {
 			return err
 		}
 		return writeOutput("tag", tag)
 
 	case "dao":
-		repo := env.req("TARGET_REPO")
-		client, ver := env.req("CLIENT"), env.req("VER")
-		fbTag, branch := env.req("FB_TAG"), env.req("BRANCH")
+		repo, ver, fbTag, branch := env.req("TARGET_REPO"), env.req("VER"), env.req("FB_TAG"), env.req("BRANCH")
 		if env.err != nil {
 			return env.err
 		}
-		tag, err := RunDAO(NewGHClient(repo), client, ver, fbTag, branch)
+		tag, err := RunDAO(NewGHClient(repo), ver, fbTag, branch)
 		if err != nil {
 			return err
 		}
@@ -81,23 +77,22 @@ func run(args []string) error {
 
 	case "go-client":
 		repo := env.req("TARGET_REPO")
-		client := env.req("CLIENT")
 		fbTag, protosTag, encTag := env.req("FB_TAG"), env.req("PROTOS_TAG"), env.req("ENC_TAG")
 		if env.err != nil {
 			return env.err
 		}
-		tag, err := RunGoClient(NewGHClient(repo), client, fbTag, protosTag, encTag)
+		tag, err := RunGoClient(NewGHClient(repo), fbTag, protosTag, encTag)
 		if err != nil {
 			return err
 		}
 		return writeOutput("tag", tag)
 
 	case "assets-dumper":
-		repo, client, fbTag, daoTag := env.req("TARGET_REPO"), env.req("CLIENT"), env.req("FB_TAG"), env.req("DAO_TAG")
+		repo := env.req("TARGET_REPO")
 		if env.err != nil {
 			return env.err
 		}
-		sha, err := RunAssetsDumper(NewGHClient(repo), client, fbTag, daoTag)
+		sha, err := RunAssetsDumper(NewGHClient(repo))
 		if err != nil {
 			return err
 		}

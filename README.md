@@ -68,22 +68,27 @@ schedule:
 
 ## 🔗 Release Chain
 
-When `global.yml` or `japan.yml` uploads a new game version, it calls `.github/workflows/release-chain.yml` to propagate the release across `arisu-archive` repositories:
+When `global.yml` or `japan.yml` uploads a new game version, it calls `.github/workflows/release-chain.yml` to propagate the release across `arisu-archive` repositories. On scheduled runs for an already-published Japan version, `japan.yml` also calls `release-chain.yml` with `resume: true`:
 
 1. `<client>-flatbuffers` (`arona` for Global, `plana` for Japan) generates schemas and publishes a release tag.
-2. `<client>-protos` generates protos against the new FlatBuffers release (`flatbuffers -> protos -> protocol-encoder-go -> go-<client>`), while `assets-dumper` updates in parallel after FlatBuffers.
-3. `bluearchive-data` bumps the key tool, extracts region assets with the updated `assets-dumper`, and merges the assets PR followed by the version PR.
+2. In parallel after FlatBuffers:
+   - `<client>-protos` -> `protocol-encoder-go` -> `go-<client>` generates protos, updates encoder tables, and publishes the Go client tag.
+   - `<client>-dao` (`arona-dao` / `plana-dao`) generates DAO bindings and publishes a release tag. Next, `assets-dumper` runs its dependency bump workflow (updating to `@latest`), merges `chore/bump-flatbuffers` if a PR is opened, and passes the resulting commit SHA (or `master` SHA when unchanged) downstream.
+3. `bluearchive-data` pins the Go client key tool (`key-tools/<client>.txt`), extracts region assets with the updated `assets-dumper` commit SHA, and merges the assets PR (into `<region>`) followed by the version PR (into `master`).
 
-Stage coordination is implemented in the stdlib-only Go CLI under `tools/release-chain/`. Code-repository jobs wait for required PR CI checks before squash-merging (`bluearchive-data` pure-data PRs have no CI checks), and re-runs verify published release versions, `go.mod`/version files, and `bluearchive-data` release/branch trees before reusing or advancing. Jobs fail fast on errors so you can resume via GitHub Actions **Re-run failed jobs**.
+Stage coordination is implemented in the Go CLI under `tools/release-chain/`, which uses `go.yaml.in/yaml/v4` to parse target workflow definitions and is verified with `go vet` and `go test -race` in `.github/workflows/test-scripts.yml`. Instead of hardcoding downstream workflow filenames, display names, or CI job names, each stage reads the target repository's `master` `.github/workflows` files and active GitHub Actions workflows:
 
-- **Manual dispatch**: run **Release Chain** (`release-chain.yml`) via `workflow_dispatch` with `package` (`com.nexon.bluearchive` or `com.YostarJP.BlueArchive`) and `game_version`.
-- **Skip downstream chain**: set `skip_chain: true` when manually dispatching `global.yml` or `japan.yml` to upload APK artifacts without triggering downstream updates.
+- **Workflow discovery & tracking**: Dispatch targets are matched uniquely from active `master` workflows by accepted `workflow_dispatch` inputs (plus `with.server` to separate Japan and Global in `bluearchive-data`, and `repository_dispatch.types` containing `bump-flatbuffers` for `assets-dumper`) and tracked via the returned `workflow_run_id`. Code-repository PRs wait for all applicable `pull_request` workflows on the PR head SHA before squash-merging with that SHA (`bluearchive-data` pure-data PRs have no CI checks). Tagged repositories follow the `googleapis/release-please-action` push workflow on `master`, merge the pending release PR, and return the published release tag for that merge commit.
+- **Re-runs & recovery**: Each upstream workflow decides whether changes exist; the CLI does not read `go.mod`, `version.txt`, generated tables, or `.release-please-manifest.json` to gate upgrades. When a dispatch produces no open update PR, tagged stages compare the branch's latest merged PR against the latest published release via GitHub's compare API—resuming Release Please if that merge is not yet released, or reusing the latest tag without touching unrelated pending release PRs. In `bluearchive-data`, if no assets PR is open, the stage confirms the region branch tree matches the region release tree before merging the version PR. API or CI failures stop the job so you can fix the issue and use GitHub Actions **Re-run failed jobs**.
+- **Scheduled Japan resume**: A scheduled `japan.yml` resume (`resume: true`) runs the upstream stages and passes `resume: true` only to `data`. Once that APK version is already published in `bluearchive-data` (`japan.txt`), `data` skips asset extraction while still checking or updating `key-tools/plana.txt`, leaving later patches to `bluearchive-data`.
+- **Manual dispatch**: Run **Release Chain** (`release-chain.yml`) via `workflow_dispatch` with `package` (`com.nexon.bluearchive` or `com.YostarJP.BlueArchive`) and `game_version`.
+- **Skip downstream chain**: Set `skip_chain: true` when manually dispatching `global.yml` or `japan.yml` to upload APK artifacts without triggering downstream updates.
 
 ### One-Time GitHub App Setup
 
-1. Create a GitHub App under `arisu-archive` with `actions: write`, `checks: read`, `contents: write`, `issues: write`, `pull-requests: write`, and `statuses: read`, and install it on all 10 chain repositories.
+1. Create a GitHub App under `arisu-archive` with `actions: write`, `checks: read`, `contents: write`, `issues: write`, `pull-requests: write`, and `statuses: read`, and install it on all 12 chain repositories (`arona-dao`, `arona-flatbuffers`, `arona-protos`, `assets-dumper`, `bluearchive-data`, `bluearchive-workflow`, `go-arona`, `go-plana`, `plana-dao`, `plana-flatbuffers`, `plana-protos`, and `protocol-encoder-go`).
 2. Add the App client ID as repository/org variable `RELEASE_CHAIN_APP_CLIENT_ID` and its PEM key as secret `RELEASE_CHAIN_APP_PRIVATE_KEY`.
-3. Run the **Release Chain Doctor** workflow (`release-chain-doctor.yml`) to verify the installation matches all 10 repositories.
+3. Run the **Release Chain Doctor** workflow (`release-chain-doctor.yml`) to verify the installation matches all 12 repositories.
 
 ## 📁 Repository Structure
 
@@ -103,7 +108,7 @@ Stage coordination is implemented in the stdlib-only Go CLI under `tools/release
 │   ├── upload.sh                # S3 upload handler
 │   └── dump_config.py           # Config file analyzer
 ├── tools/
-│   └── release-chain/           # Stdlib Go CLI for release-chain stages
+│   └── release-chain/           # Go CLI for release-chain stages
 ├── LICENSE                      # MIT License
 └── README.md                    # This file
 ```
