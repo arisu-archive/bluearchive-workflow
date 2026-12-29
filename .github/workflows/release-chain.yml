@@ -87,7 +87,6 @@ jobs:
     outputs: { tag: "${{ steps.run.outputs.tag }}" }
     env:
       TARGET_REPO: ${{ needs.plan.outputs.client }}-protos
-      CLIENT: ${{ needs.plan.outputs.client }}
       VER: ${{ needs.plan.outputs.game_version }}
       FB_TAG: ${{ needs.flatbuffers.outputs.tag }}
       BRANCH: ${{ needs.plan.outputs.protos_branch_prefix }}${{ needs.plan.outputs.game_version }}
@@ -99,7 +98,6 @@ jobs:
     outputs: { tag: "${{ steps.run.outputs.tag }}" }
     env:
       TARGET_REPO: ${{ needs.plan.outputs.client }}-dao
-      CLIENT: ${{ needs.plan.outputs.client }}
       VER: ${{ needs.plan.outputs.game_version }}
       FB_TAG: ${{ needs.flatbuffers.outputs.tag }}
       BRANCH: ${{ needs.plan.outputs.dao_branch_prefix }}${{ needs.plan.outputs.game_version }}
@@ -123,7 +121,6 @@ jobs:
     outputs: { tag: "${{ steps.run.outputs.tag }}" }
     env:
       TARGET_REPO: go-${{ needs.plan.outputs.client }}
-      CLIENT: ${{ needs.plan.outputs.client }}
       FB_TAG: ${{ needs.flatbuffers.outputs.tag }}
       PROTOS_TAG: ${{ needs.protos.outputs.tag }}
       ENC_TAG: ${{ needs.encoder.outputs.tag }}
@@ -136,9 +133,6 @@ jobs:
     outputs: { sha: "${{ steps.run.outputs.sha }}" }
     env:
       TARGET_REPO: assets-dumper
-      CLIENT: ${{ needs.plan.outputs.client }}
-      FB_TAG: ${{ needs.flatbuffers.outputs.tag }}
-      DAO_TAG: ${{ needs.dao.outputs.tag }}
     steps: *run-stage
 
   data:
