@@ -5,7 +5,6 @@ on:
     paths:
       - 'scripts/**'
       - 'requirements.txt'
-      - 'tools/release-chain/**'
       - '.github/workflows/japan.yml'
       - '.github/workflows/global.yml'
       - '.github/workflows/release-chain.yml'
@@ -54,30 +53,9 @@ jobs:
         run: |
           set -euo pipefail
           bash -n scripts/decompile.sh
+          bash -n scripts/release-chain.sh
+          shellcheck scripts/release-chain.sh
           python -B -m unittest discover -s scripts/tests -p 'test_*.py' -v
-
-  release-chain-tests:
-    name: Release Chain Go tests
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-        with:
-          sparse-checkout: tools/release-chain
-          persist-credentials: false
-      - name: Setup Go
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: tools/release-chain/go.mod
-          cache: false
-      - name: Run Go vet and race tests
-        shell: bash
-        env:
-          GOFLAGS: "-mod=readonly"
-        run: |
-          set -euo pipefail
-          go -C tools/release-chain vet ./...
-          go -C tools/release-chain test -race -count=1 -v ./...
 
   live-verify:
     name: Live binary verify (${{ matrix.region }})
