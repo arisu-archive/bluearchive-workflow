@@ -68,30 +68,34 @@ schedule:
 
 ## 🔗 Release Chain
 
-When `global.yml` or `japan.yml` uploads a new game version to S3, it caches `decompiled.zip`, `libil2cpp.so`, and `offset.txt` for the workflow run and calls `.github/workflows/release-chain.yml` to propagate updates across `arisu-archive` repositories. On scheduled runs for an already-published Japan version, `japan.yml` also calls `release-chain.yml` with `resume: true`.
+When `global.yml` or `japan.yml` uploads a new game version to S3, it caches `decompiled.zip`, `libil2cpp.so`, and `offset.txt` and triggers `.github/workflows/release-chain.yml`.
 
-The entire chain runs inside a single job in `.github/workflows/release-chain.yml` (using step-level `background`, `wait`, and `wait-all`) orchestrated by `scripts/release-chain.sh`:
+The workflow runs three jobs in order:
+- **`build`**: clones the six code repositories, generates, compiles, and tests them without write credentials, then uploads `patches/<repo>.patch` as an artifact.
+- **`publish`**: downloads the patches, applies them, opens and merges update PRs without waiting for PR CI, waits for Release Please tags, and outputs `client_tag` and `assets_dumper_sha`.
+- **`data`**: updates `key-tools/<client>.txt` in `bluearchive-data`, dispatches resource extraction, and merges the resulting PRs.
 
-1. **Build and test first (without write credentials)**:
-   - Restores the cached game files (`decompiled.zip`, `libil2cpp.so`, `offset.txt`) or downloads and caches them once from `ba.pokeguy.dev`, then shallow-clones the six code repositories (`<client>-flatbuffers`, `<client>-protos`, `<client>-dao`, `protocol-encoder-go` with its `unicorn` submodule, `go-<client>`, and `assets-dumper`) plus `bluearchive-data`.
-   - Builds Unicorn in the background alongside `<client>-flatbuffers` (including its `tests/python` suite via `uv`), then builds and tests `<client>-dao` -> `assets-dumper` in parallel with `<client>-protos` -> `protocol-encoder-go` -> `go-<client>`.
-   - Unreleased upstream modules are wired locally via `go mod edit -replace` and `go mod tidy` so every downstream repository compiles and runs its tests against the exact generated output.
-   - If any repository fails to generate, compile, or pass tests, the job stops before `wait-all`—no GitHub App token is minted and no pushes, PRs, merges, or dispatches occur.
-2. **Publish in dependency order (after `wait-all`)**:
-   - Mints a GitHub App token scoped to the six code repositories and `bluearchive-data` (skipped when `publish: false`).
-   - Publishes `<client>-flatbuffers`, then in parallel `<client>-protos` -> `protocol-encoder-go` -> `go-<client>` and `<client>-dao` -> `assets-dumper`.
-   - For each repository, `scripts/release-chain.sh` applies the diff of the generated paths (without `go.mod` and `go.sum`) onto a clean Git worktree of the latest `master`, pins just-released upstream tags with `go get` and `go mod tidy` (`assets-dumper` updates only the modules for the active region), and releases only when a staged diff exists.
-   - Update PRs are squash-merged at their exact head SHA without waiting for PR CI (PR and `master` CI still run normally on each repository without blocking the release). For tagged repositories, the script polls GitHub REST endpoints every 3 seconds until either the latest release contains the merge commit or an open `autorelease: pending` release PR on `master` contains it—ignoring older unrelated pending release PRs and retrying if the PR head moves. `assets-dumper` has no GitHub Releases and passes its resulting commit SHA downstream.
-3. **Update `bluearchive-data`**:
-   - Writes `key-tools/<client>.txt` in a clean worktree of `bluearchive-data` and opens/merges that PR through the same path when changed.
-   - Finds the unique workflow file containing `server: <region>` in `.github/workflows/*.yml`, dispatches it once by filename with `return_run_details=true`, and polls that run ID (continuing on transient HTTP 404 responses without re-dispatching).
-   - Merges the assets PR into `<region>` (or confirms the `<region>` branch tree matches the `<region>-<version>` release tree before proceeding) and then merges the version PR into `master`.
+Release order: `<client>-flatbuffers`, then `<client>-protos` -> `protocol-encoder-go` -> `go-<client>` in parallel with `<client>-dao` -> `assets-dumper`, then `bluearchive-data`.
 
-- **Re-runs & recovery**: Whether a code repository needs a release is decided locally by whether regenerating against the latest `master` and upstream tags produces a staged diff. When a tagged repository has no staged diff, `scripts/release-chain.sh` checks the branch's latest merged PR against the latest published release via GitHub's compare API—finishing the Release Please PR if that merge is not yet released without opening a second update PR, or reusing the latest tag without touching unrelated pending release PRs. In `bluearchive-data`, if no assets PR is open, the stage confirms the region branch tree matches the region release tree before merging the version PR.
-- **Scheduled Japan resume**: A scheduled `japan.yml` resume (`resume: true`) runs the build and publish stages and passes `resume: true` to `data`. Once that APK version is already published in `bluearchive-data` (`japan.txt`), `data` skips asset extraction while still checking or updating `key-tools/plana.txt`, leaving later patches to `bluearchive-data`.
-- **Manual dispatch & dry-run**: Run **Release Chain** (`release-chain.yml`) via `workflow_dispatch` with `package` (`com.nexon.bluearchive` or `com.YostarJP.BlueArchive`), `game_version`, and optional `publish` (`true`). Setting `publish: false` walks the same build, diff, and workflow-discovery path without minting the write token or performing any writes.
-- **Skip downstream chain**: Set `skip_chain: true` when manually dispatching `global.yml` or `japan.yml` to upload APK artifacts without triggering downstream updates.
-- **Script verification**: `.github/workflows/test-scripts.yml` validates `scripts/release-chain.sh` with `bash -n`, `shellcheck`, and offline integration tests in `scripts/tests/test_release_chain.py`.
+| Failed in | What **Re-run failed jobs** does |
+|---|---|
+| `build` | Re-runs from `build` (code or tooling fixes need a fresh build and test). |
+| `publish` | Re-runs only `publish` (then `data`) with the same patches; already-merged patches are skipped, unreleased merges finish Release Please, and released repos reuse their tag. |
+| `data` | Re-runs only `data` using the saved `client_tag` and `assets_dumper_sha` outputs. |
+
+- **Manual run / dry-run**: dispatch `release-chain.yml` with `package`, `game_version`, and `publish: false` to run all three jobs read-only without minting write tokens.
+- **Skip chain**: pass `skip_chain: true` when dispatching `global.yml` or `japan.yml`.
+- **Japan resume**: scheduled `japan.yml` runs pass `resume: true`; if that version is already in `japan.txt`, `data` only updates `key-tools/plana.txt` and skips extraction.
+
+| To change | Open |
+|---|---|
+| Job order, triggers, or runner setup | `.github/workflows/release-chain.yml` |
+| Repo names, branches, PR titles, labels, or dependencies | `scripts/release_chain/repos.py` |
+| Code generation, build, test, or patch export | `scripts/release_chain/build.py` |
+| Patch application, PR merge, or Release Please polling | `scripts/release_chain/publish.py` |
+| `bluearchive-data` key tools, dispatch, or PR merging | `scripts/release_chain/data.py` |
+| GitHub CLI / API calls | `scripts/release_chain/github.py` |
+| CLI subcommands | `scripts/release_chain/__main__.py` |
 
 ### One-Time GitHub App Setup
 
@@ -109,12 +113,12 @@ The entire chain runs inside a single job in `.github/workflows/release-chain.ym
 │   └── workflows/
 │       ├── global.yml            # Global APK update workflow
 │       ├── japan.yml             # Japan APK update workflow
-│       ├── release-chain.yml     # Single-job downstream release chain workflow
+│       ├── release-chain.yml     # Three-job downstream release chain workflow (build, publish, data)
 │       ├── release-chain-doctor.yml # GitHub App installation verifier
 │       └── test-scripts.yml      # Offline script and unit test CI
 ├── scripts/
 │   ├── decompile.sh              # Decompilation, wire-order verification, and offset/key extraction
-│   ├── release-chain.sh          # Build, test, publish, and data orchestration for the release chain
+│   ├── release_chain/            # Build, test, publish, and data orchestration for the release chain
 │   ├── dump_config.py            # Config file analyzer
 │   ├── decrypt_config.py         # Config decryptor
 │   ├── wire_order/               # MemoryPack wire-order verifier

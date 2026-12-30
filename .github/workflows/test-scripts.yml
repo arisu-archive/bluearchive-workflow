@@ -53,8 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           bash -n scripts/decompile.sh
-          bash -n scripts/release-chain.sh
-          shellcheck scripts/release-chain.sh
+          python -B -m compileall -q scripts/release_chain
           python -B -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
   live-verify:

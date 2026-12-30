@@ -20,47 +20,28 @@ concurrency:
   group: "release-chain-${{ inputs.package }}"
   cancel-in-progress: false
 
+env:
+  PACKAGE: ${{ inputs.package }}
+  VER: ${{ inputs.game_version }}
+  PUBLISH: ${{ inputs.publish && 'true' || 'false' }}
+  RESUME: ${{ inputs.resume && 'true' || 'false' }}
+
 jobs:
-  release-chain:
+  build:
     runs-on: ubuntu-latest
     steps:
-      - name: Plan release chain targets
-        id: plan
-        env:
-          PKG: ${{ inputs.package }}
-          VER: ${{ inputs.game_version }}
-          RESUME_IN: ${{ inputs.resume }}
-          PUBLISH_IN: ${{ inputs.publish }}
-        run: |
-          set -euo pipefail
-          [[ "$VER" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::Invalid game_version: $VER"; exit 1; }
-          case "$PKG" in
-            com.nexon.bluearchive)    client=arona; region=global ;;
-            com.YostarJP.BlueArchive) client=plana; region=japan  ;;
-            *) echo "::error::Unsupported package: $PKG"; exit 1 ;;
-          esac
-          printf 'client=%s\nregion=%s\n' "$client" "$region" >> "$GITHUB_OUTPUT"
-          printf 'PACKAGE=%s\nVER=%s\nCLIENT=%s\nREGION=%s\nRESUME=%s\nPUBLISH=%s\nCHAIN_ROOT=%s/repos\nGAME_DIR=%s\nSTATE_DIR=%s/release-chain-state\n' \
-            "$PKG" "$VER" "$client" "$region" "${RESUME_IN:-false}" "${PUBLISH_IN:-true}" "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" >> "$GITHUB_ENV"
-
       - uses: actions/checkout@v6
-        with: { sparse-checkout: scripts, persist-credentials: false }
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
 
-      - name: Shallow clone repositories
-        run: |
-          set -euo pipefail
-          mkdir -p "$CHAIN_ROOT"
-          git clone --depth 1 --branch master "https://github.com/arisu-archive/${CLIENT}-flatbuffers.git" "$CHAIN_ROOT/flatbuffers" &
-          git clone --depth 1 --branch master "https://github.com/arisu-archive/${CLIENT}-protos.git" "$CHAIN_ROOT/protos" &
-          git clone --depth 1 --branch master "https://github.com/arisu-archive/${CLIENT}-dao.git" "$CHAIN_ROOT/dao" &
-          git clone --depth 1 --branch master --recurse-submodules --shallow-submodules "https://github.com/arisu-archive/protocol-encoder-go.git" "$CHAIN_ROOT/encoder" &
-          git clone --depth 1 --branch master "https://github.com/arisu-archive/go-${CLIENT}.git" "$CHAIN_ROOT/client" &
-          git clone --depth 1 --branch master "https://github.com/arisu-archive/assets-dumper.git" "$CHAIN_ROOT/assets-dumper" &
-          git clone --depth 1 --branch master "https://github.com/arisu-archive/bluearchive-data.git" "$CHAIN_ROOT/data" &
-          failed=0; for p in $(jobs -p); do wait "$p" || failed=1; done; [ "$failed" = 0 ]
+      - name: Clone code repositories
+        run: python3 -B scripts/release_chain clone code
 
       - uses: actions/setup-go@v6
-        with: { go-version-file: repos/client/go.mod, cache: false }
+        with:
+          go-version-file: repos/client/go.mod
+          cache: false
 
       - uses: actions/cache@v6
         with:
@@ -83,11 +64,12 @@ jobs:
         id: game-files
         run: |
           set -euo pipefail
-          if [[ -s decompiled.zip && -s libil2cpp.so && -s offset.txt ]]; then exit 0; fi
-          for f in decompiled.zip libil2cpp.so offset.txt; do
-            curl -fsSL --retry 3 "https://ba.pokeguy.dev/${PACKAGE}/${VER}/${f}" -o "./${f}" &
-          done
-          failed=0; for p in $(jobs -p); do wait "$p" || failed=1; done; [ "$failed" = 0 ]
+          if [[ -s decompiled.zip && -s libil2cpp.so && -s offset.txt ]]; then
+            exit 0
+          fi
+          curl -fsSL --retry 3 "https://ba.pokeguy.dev/${PACKAGE}/${VER}/decompiled.zip" -o ./decompiled.zip
+          curl -fsSL --retry 3 "https://ba.pokeguy.dev/${PACKAGE}/${VER}/libil2cpp.so" -o ./libil2cpp.so
+          curl -fsSL --retry 3 "https://ba.pokeguy.dev/${PACKAGE}/${VER}/offset.txt" -o ./offset.txt
           echo "downloaded=true" >> "$GITHUB_OUTPUT"
 
       - if: steps.game-files.outputs.downloaded == 'true'
@@ -102,55 +84,157 @@ jobs:
       - name: Install Task, golangci-lint, and uv
         run: |
           set -euo pipefail
-          bin="$RUNNER_TEMP/chain-bin"; mkdir -p "$bin"
-          task_ver="$(awk '$1 == "TASK_VERSION:" { gsub(/[\x27"\r]/, "", $2); print $2; exit }' "$CHAIN_ROOT/encoder/Taskfile.yml")"
-          curl -fsSL --retry 3 "https://github.com/go-task/task/releases/download/${task_ver}/task_linux_amd64.tar.gz" | tar -xz -C "$bin" task &
-          curl -fsSL --retry 3 "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz" | tar -xz --strip-components=1 -C "$bin" golangci-lint-2.16.0-linux-amd64/golangci-lint &
-          curl -fsSL --retry 3 "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz" | tar -xz --strip-components=1 -C "$bin" uv-x86_64-unknown-linux-gnu/uv &
-          failed=0; for p in $(jobs -p); do wait "$p" || failed=1; done; [ "$failed" = 0 ]
+          bin="$RUNNER_TEMP/chain-bin"
+          mkdir -p "$bin"
+          task_ver="$(awk '$1 == "TASK_VERSION:" { gsub(/[\x27"\r]/, "", $2); print $2; exit }' repos/encoder/Taskfile.yml)"
+          curl -fsSL --retry 3 "https://github.com/go-task/task/releases/download/${task_ver}/task_linux_amd64.tar.gz" | tar -xz -C "$bin" task
+          curl -fsSL --retry 3 "https://github.com/golangci/golangci-lint/releases/download/v2.16.0/golangci-lint-2.16.0-linux-amd64.tar.gz" | tar -xz --strip-components=1 -C "$bin" golangci-lint-2.16.0-linux-amd64/golangci-lint
+          curl -fsSL --retry 3 "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz" | tar -xz --strip-components=1 -C "$bin" uv-x86_64-unknown-linux-gnu/uv
           echo "$bin" >> "$GITHUB_PATH"
 
-      - { id: unicorn, background: true, run: ./scripts/release-chain.sh build unicorn }
-      - run: ./scripts/release-chain.sh build flatbuffers
-      - { id: dao, background: true, run: ./scripts/release-chain.sh build dao assets-dumper }
-      - run: ./scripts/release-chain.sh build protos
+      - name: Build unicorn
+        id: unicorn
+        background: true
+        run: python3 -B scripts/release_chain build unicorn
+
+      - name: Build flatbuffers
+        run: python3 -B scripts/release_chain build flatbuffers
+
+      - name: Build dao and assets-dumper
+        id: dao
+        background: true
+        run: python3 -B scripts/release_chain build dao assets-dumper
+
+      - name: Build protos
+        run: python3 -B scripts/release_chain build protos
+
       - wait: [unicorn]
-      - run: ./scripts/release-chain.sh build encoder client
+
+      - name: Build encoder and client
+        run: python3 -B scripts/release_chain build encoder client
+
       - wait-all:
 
-      # Everything passed; only from here on do steps get the App token.
-      - id: token
+      - name: Export generated patches
+        run: python3 -B scripts/release_chain export-patches
+
+      - name: Upload generated patches
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-chain-patches
+          path: patches
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      client_tag: ${{ steps.outputs.outputs.client_tag }}
+      assets_dumper_sha: ${{ steps.outputs.outputs.assets_dumper_sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Clone code repositories
+        id: clone
+        run: python3 -B scripts/release_chain clone code
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: repos/client/go.mod
+          cache: false
+
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: chain-go-${{ hashFiles('repos/*/go.sum', 'repos/encoder/tools/go.sum') }}
+          restore-keys: chain-go-
+
+      - name: Download generated patches
+        uses: actions/download-artifact@v8
+        with:
+          name: release-chain-patches
+          path: patches
+
+      - name: Mint GitHub App token
+        id: token
         if: inputs.publish
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
           owner: arisu-archive
-          repositories: |
-            ${{ steps.plan.outputs.client }}-flatbuffers
-            ${{ steps.plan.outputs.client }}-protos
-            ${{ steps.plan.outputs.client }}-dao
-            protocol-encoder-go
-            go-${{ steps.plan.outputs.client }}
-            assets-dumper
-            bluearchive-data
+          repositories: ${{ steps.clone.outputs.repositories }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+
+      - name: Publish flatbuffers
+        timeout-minutes: 10
+        env:
+          GH_TOKEN: ${{ inputs.publish && steps.token.outputs.token || github.token }}
+        run: python3 -B scripts/release_chain publish flatbuffers
+
+      - name: Publish protos, encoder, and client
+        id: go
+        background: true
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ inputs.publish && steps.token.outputs.token || github.token }}
+        run: python3 -B scripts/release_chain publish protos encoder client
+
+      - name: Publish dao and assets-dumper
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ inputs.publish && steps.token.outputs.token || github.token }}
+        run: python3 -B scripts/release_chain publish dao assets-dumper
+
+      - wait: [go]
+
+      - name: Export publish outputs
+        id: outputs
+        run: |
+          set -euo pipefail
+          echo "client_tag=$(cat "$RUNNER_TEMP/release-chain-state/tag-client")" >> "$GITHUB_OUTPUT"
+          echo "assets_dumper_sha=$(cat "$RUNNER_TEMP/release-chain-state/sha-assets-dumper")" >> "$GITHUB_OUTPUT"
+
+  data:
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Clone bluearchive-data
+        id: clone
+        run: python3 -B scripts/release_chain clone data
+
+      - name: Mint GitHub App token
+        id: token
+        if: inputs.publish
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_CHAIN_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_CHAIN_APP_PRIVATE_KEY }}
+          owner: arisu-archive
+          repositories: ${{ steps.clone.outputs.repositories }}
           permission-actions: write
           permission-contents: write
           permission-issues: write
           permission-pull-requests: write
 
-      - timeout-minutes: 10
-        env: { GH_TOKEN: "${{ inputs.publish && steps.token.outputs.token || github.token }}" }
-        run: ./scripts/release-chain.sh publish flatbuffers
-      - id: go
-        background: true
-        timeout-minutes: 20
-        env: { GH_TOKEN: "${{ inputs.publish && steps.token.outputs.token || github.token }}" }
-        run: ./scripts/release-chain.sh publish protos encoder client
-      - timeout-minutes: 15
-        env: { GH_TOKEN: "${{ inputs.publish && steps.token.outputs.token || github.token }}" }
-        run: ./scripts/release-chain.sh publish dao assets-dumper
-      - wait: [go]
-      - timeout-minutes: 45
-        env: { GH_TOKEN: "${{ inputs.publish && steps.token.outputs.token || github.token }}" }
-        run: ./scripts/release-chain.sh data
+      - name: Update bluearchive-data
+        timeout-minutes: 45
+        env:
+          GH_TOKEN: ${{ inputs.publish && steps.token.outputs.token || github.token }}
+        run: |
+          python3 -B scripts/release_chain data \
+            --client-tag "${{ needs.publish.outputs.client_tag }}" \
+            --assets-dumper-sha "${{ needs.publish.outputs.assets_dumper_sha }}"
