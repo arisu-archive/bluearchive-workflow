@@ -68,21 +68,34 @@ schedule:
 
 ## 🔗 Release Chain
 
-When `global.yml` or `japan.yml` uploads a new game version, it calls `.github/workflows/release-chain.yml` to propagate the release across `arisu-archive` repositories. On scheduled runs for an already-published Japan version, `japan.yml` also calls `release-chain.yml` with `resume: true`:
+When `global.yml` or `japan.yml` uploads a new game version to S3, it caches `decompiled.zip`, `libil2cpp.so`, and `offset.txt` and triggers `.github/workflows/release-chain.yml`.
 
-1. `<client>-flatbuffers` (`arona` for Global, `plana` for Japan) generates schemas and publishes a release tag.
-2. In parallel after FlatBuffers:
-   - `<client>-protos` -> `protocol-encoder-go` -> `go-<client>` generates protos, updates encoder tables, and publishes the Go client tag.
-   - `<client>-dao` (`arona-dao` / `plana-dao`) generates DAO bindings and publishes a release tag. Next, `assets-dumper` runs its dependency bump workflow (updating to `@latest`), merges `chore/bump-flatbuffers` if a PR is opened, and passes the resulting commit SHA (or `master` SHA when unchanged) downstream.
-3. `bluearchive-data` pins the Go client key tool (`key-tools/<client>.txt`), extracts region assets with the updated `assets-dumper` commit SHA, and merges the assets PR (into `<region>`) followed by the version PR (into `master`).
+The workflow runs three jobs in order:
+- **`build`**: clones the six code repositories, generates, compiles, and tests them without write credentials, then uploads `patches/<repo>.patch` as an artifact.
+- **`publish`**: downloads the patches, applies them, opens and merges update PRs without waiting for PR CI, waits for Release Please tags, and outputs `client_tag` and `assets_dumper_sha`.
+- **`data`**: updates `key-tools/<client>.txt` in `bluearchive-data`, dispatches resource extraction, and merges the resulting PRs.
 
-Stage coordination is implemented in the Go CLI under `tools/release-chain/`, which uses `go.yaml.in/yaml/v4` to parse target workflow definitions and is verified with `go vet` and `go test -race` in `.github/workflows/test-scripts.yml`. Instead of hardcoding downstream workflow filenames, display names, or CI job names, each stage reads the target repository's `master` `.github/workflows` files and active GitHub Actions workflows:
+Release order: `<client>-flatbuffers`, then `<client>-protos` -> `protocol-encoder-go` -> `go-<client>` in parallel with `<client>-dao` -> `assets-dumper`, then `bluearchive-data`.
 
-- **Workflow discovery & tracking**: Dispatch targets are matched uniquely from active `master` workflows by accepted `workflow_dispatch` inputs (plus `with.server` to separate Japan and Global in `bluearchive-data`, and `repository_dispatch.types` containing `bump-flatbuffers` for `assets-dumper`) and tracked via the returned `workflow_run_id`. Code-repository PRs wait for all applicable `pull_request` workflows on the PR head SHA before squash-merging with that SHA (`bluearchive-data` pure-data PRs have no CI checks). Tagged repositories follow the `googleapis/release-please-action` push workflow on `master`, merge the pending release PR, and return the published release tag for that merge commit.
-- **Re-runs & recovery**: Each upstream workflow decides whether changes exist; the CLI does not read `go.mod`, `version.txt`, generated tables, or `.release-please-manifest.json` to gate upgrades. When a dispatch produces no open update PR, tagged stages compare the branch's latest merged PR against the latest published release via GitHub's compare API—resuming Release Please if that merge is not yet released, or reusing the latest tag without touching unrelated pending release PRs. In `bluearchive-data`, if no assets PR is open, the stage confirms the region branch tree matches the region release tree before merging the version PR. API or CI failures stop the job so you can fix the issue and use GitHub Actions **Re-run failed jobs**.
-- **Scheduled Japan resume**: A scheduled `japan.yml` resume (`resume: true`) runs the upstream stages and passes `resume: true` only to `data`. Once that APK version is already published in `bluearchive-data` (`japan.txt`), `data` skips asset extraction while still checking or updating `key-tools/plana.txt`, leaving later patches to `bluearchive-data`.
-- **Manual dispatch**: Run **Release Chain** (`release-chain.yml`) via `workflow_dispatch` with `package` (`com.nexon.bluearchive` or `com.YostarJP.BlueArchive`) and `game_version`.
-- **Skip downstream chain**: Set `skip_chain: true` when manually dispatching `global.yml` or `japan.yml` to upload APK artifacts without triggering downstream updates.
+| Failed in | What **Re-run failed jobs** does |
+|---|---|
+| `build` | Re-runs from `build` (code or tooling fixes need a fresh build and test). |
+| `publish` | Re-runs only `publish` (then `data`) with the same patches; already-merged patches are skipped, unreleased merges finish Release Please, and released repos reuse their tag. |
+| `data` | Re-runs only `data` using the saved `client_tag` and `assets_dumper_sha` outputs. |
+
+- **Manual run / dry-run**: dispatch `release-chain.yml` with `package`, `game_version`, and `publish: false` to run all three jobs read-only without minting write tokens.
+- **Skip chain**: pass `skip_chain: true` when dispatching `global.yml` or `japan.yml`.
+- **Japan resume**: when `japan.yml` finds that the current version is already uploaded, it runs the chain again with `resume: true` to finish or refresh that release; if the version is already in `japan.txt`, `data` only updates `key-tools/plana.txt` and skips extraction.
+
+| To change | Open |
+|---|---|
+| Job order, triggers, or runner setup | `.github/workflows/release-chain.yml` |
+| Repo names, branches, PR titles, labels, or dependencies | `scripts/release_chain/repos.py` |
+| Code generation, build, test, or patch export | `scripts/release_chain/build.py` |
+| Patch application, PR merge, or Release Please polling | `scripts/release_chain/publish.py` |
+| `bluearchive-data` key tools, dispatch, or PR merging | `scripts/release_chain/data.py` |
+| GitHub CLI / API calls | `scripts/release_chain/github.py` |
+| CLI subcommands | `scripts/release_chain/__main__.py` |
 
 ### One-Time GitHub App Setup
 
@@ -95,22 +108,23 @@ Stage coordination is implemented in the Go CLI under `tools/release-chain/`, wh
 ```
 ├── .github/
 │   ├── actions/
-│   │   ├── apk_inspector/
-│   │   │   └── action.yml       # Action definition
-│   ├── workflows/
-│   │   ├── global.yml           # Global workflow
-│   │   ├── japan.yml            # Japan workflow
-│   │   └── release-chain.yml    # Downstream release chain workflow
+│   │   └── apk_inspector/
+│   │       └── action.yml        # Action definition
+│   └── workflows/
+│       ├── global.yml            # Global APK update workflow
+│       ├── japan.yml             # Japan APK update workflow
+│       ├── release-chain.yml     # Three-job downstream release chain workflow (build, publish, data)
+│       ├── release-chain-doctor.yml # GitHub App installation verifier
+│       └── test-scripts.yml      # Offline script and unit test CI
 ├── scripts/
-│   ├── download.sh              # APK downloader
-│   ├── extract-version.sh       # Version extractor
-│   ├── decompile.sh             # Decompilation utilities
-│   ├── upload.sh                # S3 upload handler
-│   └── dump_config.py           # Config file analyzer
-├── tools/
-│   └── release-chain/           # Go CLI for release-chain stages
-├── LICENSE                      # MIT License
-└── README.md                    # This file
+│   ├── decompile.sh              # Decompilation, wire-order verification, and offset/key extraction
+│   ├── release_chain/            # Build, test, publish, and data orchestration for the release chain
+│   ├── dump_config.py            # Config file analyzer
+│   ├── decrypt_config.py         # Config decryptor
+│   ├── wire_order/               # MemoryPack wire-order verifier
+│   └── tests/                    # Offline Python unit and integration tests
+├── LICENSE                       # MIT License
+└── README.md                     # This file
 ```
 
 ## 🤝 Contributing

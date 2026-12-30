@@ -103,6 +103,15 @@ jobs:
           aws s3 cp ./wire-order.json s3://bluearchive/${{ env.PACKAGE_NAME }}/${{ steps.inspect-apk.outputs.version }}/wire-order.json
           aws s3 cp ./key.pem s3://bluearchive/${{ env.PACKAGE_NAME }}/${{ steps.inspect-apk.outputs.version }}/key.pem
           aws s3 cp ./version.txt s3://bluearchive/${{ env.PACKAGE_NAME }}/version.txt
+      - name: Cache game files for release chain
+        if: steps.inspect-apk.outputs.skip == 'false'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            decompiled.zip
+            libil2cpp.so
+            offset.txt
+          key: game-${{ env.PACKAGE_NAME }}-${{ steps.inspect-apk.outputs.version }}-${{ github.run_id }}
 
   release-chain:
     needs: inspect-apk
