@@ -48,7 +48,7 @@ def enumer(cwd: Path, type_name: str, file_path: str) -> None:
 
 def lint_fix(cwd: Path, cache_dir: Path) -> None:
     run(
-        "golangci-lint", "run", "--disable", "gomoddirectives", "--fix", "./...",
+        "golangci-lint", "run", "--disable", "gomoddirectives", "--fix", "--allow-parallel-runners", "./...",
         cwd=cwd, env={"GOLANGCI_LINT_CACHE": str(cache_dir)},
     )
 
