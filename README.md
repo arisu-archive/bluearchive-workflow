@@ -85,7 +85,7 @@ Release order: `<client>-flatbuffers`, then `<client>-protos` -> `protocol-encod
 
 - **Manual run / dry-run**: dispatch `release-chain.yml` with `package`, `game_version`, and `publish: false` to run all three jobs read-only without minting write tokens.
 - **Skip chain**: pass `skip_chain: true` when dispatching `global.yml` or `japan.yml`.
-- **Japan resume**: scheduled `japan.yml` runs pass `resume: true`; if that version is already in `japan.txt`, `data` only updates `key-tools/plana.txt` and skips extraction.
+- **Japan resume**: when `japan.yml` finds that the current version is already uploaded, it runs the chain again with `resume: true` to finish or refresh that release; if the version is already in `japan.txt`, `data` only updates `key-tools/plana.txt` and skips extraction.
 
 | To change | Open |
 |---|---|
